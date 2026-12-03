@@ -39,8 +39,7 @@ NAMESPACE = os.environ.get("VIVAMEM_NAMESPACE", "").strip()
 # sconosciuto in scrittura produce un `warning` nella risposta e un contatore
 # in memory_health(); con VIVAMEM_STRICT_AGENTS=1 viene rifiutato. Le etichette
 # restano ATTRIBUZIONE, non controllo di accesso (C11).
-KNOWN_AGENTS = {"claude-code", "codex", "hermes", "openclaw", "cowork",
-                "n8n", "sleep-cycle", "antigravity"}
+KNOWN_AGENTS = {"claude-code", "codex", "hermes", "openclaw", "cowork", "n8n", "sleep-cycle", "antigravity"}
 STRICT_AGENTS = os.environ.get("VIVAMEM_STRICT_AGENTS", "").strip() == "1"
 
 
@@ -188,21 +187,40 @@ def memory_recall(
     """Retrieval multi-ramo RRF (BM25, grafo, recenza, semantico se attivo) con
     filtri stretti su tutti i rami e vicini. Ritorna snippet, coverage,
     est_tokens e confidence lessicale (alta|media|bassa). Logga telemetria."""
+    tier_eff = "bulk" if tier == "bulk" else "curated"
+    caller_ns = _agent("")
     try:
         res, conf, cov = mem.recall_with_confidence(
             query, k=k, agent=agent or None, kind=kind or None,
             since_days=since_days or None,
-            tier="bulk" if tier == "bulk" else "curated", caller=_agent(""),
+            tier=tier_eff, caller=caller_ns,
             session_id=session_id or None, order=order or "rank",
             context_any_kind=bool(context_any_kind))
     except Exception as e:
         return _err(e)
+    rel_lessons: list[dict] = []
+    if tier_eff == "curated":
+        lesson_agent = (agent or "").strip() or (
+            caller_ns if caller_ns and caller_ns != "unknown" else None)
+        try:
+            rel_lessons = [
+                {"id": l["id"], "scope": l["scope"], "lesson": l["lesson"],
+                 "coverage": l["coverage"]}
+                for l in mem.recall_lessons(query, agent=lesson_agent, limit=3)
+            ]
+        except Exception:
+            rel_lessons = []
     if not res:
-        return _j({"results": [], "confidence": conf, "max_coverage": cov,
-                   "order": order, "mode": mode, "session_id": session_id or None,
-                   "hint": "Nessun match nel tier curato. Prova parole diverse, "
-                           "graph_query(entita) se cerchi un fatto, oppure "
-                           "tier='bulk' per i dump di sessione."})
+        empty_payload = {
+            "results": [], "confidence": conf, "max_coverage": cov,
+            "order": order, "mode": mode, "session_id": session_id or None,
+            "hint": "Nessun match nel tier curato. Prova parole diverse, "
+                    "graph_query(entita) se cerchi un fatto, oppure "
+                    "tier='bulk' per i dump di sessione.",
+        }
+        if rel_lessons:
+            empty_payload["relevant_lessons"] = rel_lessons
+        return _j(empty_payload)
     out = []
     for r in res:
         d = {"id": r.id, "ts": r.ts, "agent": r.agent, "kind": r.kind,
@@ -220,6 +238,8 @@ def memory_recall(
         out.append(d)
     payload = {"results": out, "confidence": conf, "max_coverage": cov,
                "order": order, "mode": mode, "session_id": session_id or None}
+    if rel_lessons:
+        payload["relevant_lessons"] = rel_lessons
     if conf == "bassa":
         payload["warning"] = (
             "SOSTEGNO DEBOLE: nessun episodio contiene la maggior parte dei "
@@ -747,6 +767,15 @@ def compile_context(
 
 
 if __name__ == "__main__":
+    from pathlib import Path as _Path
+    _default_sock = _Path.home() / ".vivamem" / "embed.sock"
+    _default_db = (_Path.home() / ".vivamem" / "memory.db").resolve()
+    if (os.environ.get("VIVAMEM_EMBED_FAKE", "").strip() != "1"
+            and not os.environ.get("VIVAMEM_EMBED_SOCKET", "").strip()
+            and _default_sock.exists()
+            and _Path(mem.db_path).resolve() == _default_db):
+        os.environ["VIVAMEM_EMBED_SOCKET"] = str(_default_sock)
+        mem.invalidate_semantic_cache()
     if "--http" in sys.argv:
         port = 8765
         if "--port" in sys.argv:

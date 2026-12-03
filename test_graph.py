@@ -55,7 +55,7 @@ def test_resolution_tiers(tmp):
     check("tier2 learned alias", c["id"] == a["id"] and c["status"] == "matched_alias")
     d = g.resolve_entity("CLIENTE  NORD   VELA!!")
     check("tier3 normalized name", d["id"] == a["id"], str(d))
-    e = g.resolve_entity("Cliente Nord Velas")  # typo, ratio > 0.94
+    e = g.resolve_entity("Cliente Nord Velas")  # typo, ratio > 0.92
     check("tier4 fuzzy auto-merge", e["id"] == a["id"] and e["status"] == "merged_fuzzy",
           str(e))
     f = g.resolve_entity("Cliente Nord Velasquez")  # gray zone

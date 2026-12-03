@@ -37,7 +37,7 @@ assert len(active) == 1 and active[0]["object"] == "850 EUR"
 
 # 6. Sleep cycle + STATE.md
 for _ in range(4):
-    m.recall("iPhone 16 Pro listing")
+    m.recall("prodotto-42 listing")
 out = m.consolidate()
 state = open(os.environ["VIVAMEM_STATE"]).read()
 assert "850 EUR" in state and "Lezioni" in state and "ep:" in state

@@ -46,6 +46,12 @@ import rank as _rank
 DEFAULT_DB = os.environ.get("VIVAMEM_DB", str(Path.home() / ".vivamem" / "memory.db"))
 DEFAULT_STATE = os.environ.get("VIVAMEM_STATE", str(Path.home() / ".vivamem" / "STATE.md"))
 
+# Scope riservati a singoli agenti (isolamento tra namespace); gli scope di
+# dominio (es. shopify, domotica, apple-home-shortcuts) restano condivisi.
+KNOWN_AGENT_SCOPES = frozenset({
+    "claude-code", "codex", "hermes", "openclaw", "cowork", "n8n", "sleep-cycle", "antigravity",
+})
+
 # Schema di base: creato solo su DB nuovi. L'evoluzione passa da migrations.py,
 # che e' l'unico posto autorizzato a cambiare lo schema di un archivio esistente.
 SCHEMA = """
@@ -85,6 +91,51 @@ CREATE TABLE IF NOT EXISTS agent_state (
     updated_at REAL NOT NULL,
     PRIMARY KEY (agent, key)
 );
+"""
+
+_BULK_ARCHIVE_SCHEMA = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+
+CREATE TABLE IF NOT EXISTS bulk_episodes (
+    id                INTEGER PRIMARY KEY,
+    ts                REAL NOT NULL,
+    agent             TEXT NOT NULL DEFAULT 'unknown',
+    kind              TEXT NOT NULL DEFAULT 'note',
+    content           TEXT NOT NULL,
+    tags              TEXT NOT NULL DEFAULT '',
+    importance        REAL NOT NULL DEFAULT 0.5,
+    access_count      INTEGER NOT NULL DEFAULT 0,
+    last_access       REAL,
+    tier              TEXT NOT NULL DEFAULT 'bulk',
+    header            TEXT NOT NULL DEFAULT '',
+    source_kind       TEXT,
+    trust             INTEGER,
+    session_id        TEXT,
+    content_sha       TEXT,
+    parent_episode_id INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_bulk_ep_ts      ON bulk_episodes(ts);
+CREATE INDEX IF NOT EXISTS idx_bulk_ep_session ON bulk_episodes(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_bulk_ep_sha     ON bulk_episodes(session_id, content_sha);
+CREATE INDEX IF NOT EXISTS idx_bulk_ep_parent  ON bulk_episodes(parent_episode_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS bulk_episodes_fts USING fts5(
+    header, content, tags,
+    content='bulk_episodes', content_rowid='id',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS bulk_episodes_ai AFTER INSERT ON bulk_episodes BEGIN
+    INSERT INTO bulk_episodes_fts(rowid, header, content, tags)
+        VALUES (new.id, new.header, new.content, new.tags);
+END;
+
+CREATE TRIGGER IF NOT EXISTS bulk_episodes_ad AFTER DELETE ON bulk_episodes BEGIN
+    INSERT INTO bulk_episodes_fts(bulk_episodes_fts, rowid, header, content, tags)
+        VALUES ('delete', old.id, old.header, old.content, old.tags);
+END;
 """
 
 STALE_AFTER_DAYS = 7
@@ -236,6 +287,17 @@ class VivaMem:
                  auto_migrate: bool = True):
         self.db_path = db_path
         self.state_path = state_path
+        self._bulk_con_obj: Optional[sqlite3.Connection] = None
+        env_bulk = os.environ.get("VIVAMEM_BULK_DB", "").strip()
+        if env_bulk:
+            self.bulk_db_path = env_bulk
+        elif db_path == ":memory:":
+            self.bulk_db_path = ""
+        else:
+            dbp = Path(db_path)
+            bname = ("bulk_archive.db" if dbp.name == "memory.db"
+                     else f"{dbp.stem}_bulk_archive.db")
+            self.bulk_db_path = str(dbp.with_name(bname))
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         fresh = not Path(db_path).exists() or Path(db_path).stat().st_size == 0
         self.con = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
@@ -309,6 +371,41 @@ class VivaMem:
         l'errore che il solo busy_timeout non puo' sostituire."""
         return _WriteTxn(self)
 
+    def _bulk_con(self, create: bool = False) -> Optional[sqlite3.Connection]:
+        """Connessione pigra al DB compagno `bulk_archive.db`. Ritorna None finche'
+        l'archivio non esiste (zero overhead su DB piccoli/test)."""
+        with self._wlock:
+            if not self.bulk_db_path:
+                return None
+            bp = Path(self.bulk_db_path)
+            if self._bulk_con_obj is not None:
+                if create or (bp.exists() and bp.stat().st_size > 0):
+                    return self._bulk_con_obj
+                try:
+                    self._bulk_con_obj.close()
+                except Exception:
+                    pass
+                self._bulk_con_obj = None
+                return None
+            if not create and (not bp.exists() or bp.stat().st_size == 0):
+                return None
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            con = sqlite3.connect(self.bulk_db_path, check_same_thread=False,
+                                  timeout=30, isolation_level=None)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA synchronous=NORMAL")
+            con.execute("PRAGMA busy_timeout=15000")
+            for extra in ("PRAGMA cache_size=-8000", "PRAGMA temp_store=MEMORY"):
+                try:
+                    con.execute(extra)
+                except Exception:
+                    pass
+            if create:
+                con.executescript(_BULK_ARCHIVE_SCHEMA)
+            self._bulk_con_obj = con
+            return con
+
     def close(self) -> None:
         with self._wlock:
             try:
@@ -316,6 +413,12 @@ class VivaMem:
                 self.con.execute("PRAGMA optimize")
             except Exception:
                 pass
+            if self._bulk_con_obj is not None:
+                try:
+                    self._bulk_con_obj.close()
+                except Exception:
+                    pass
+                self._bulk_con_obj = None
             self.con.close()
 
     # ---------------------------------------------------------------- episodi
@@ -433,13 +536,10 @@ class VivaMem:
                         agent: str | None,
                         session_id: str | None = None) -> tuple[list, str]:
         """BM25 sull'indice del tier richiesto. Prima AND (precisione), poi OR
-        come fallback se i risultati sono troppo pochi."""
+        come fallback se i risultati sono troppo pochi. Per tier='bulk' interroga
+        anche il DB compagno `bulk_archive.db` se presente."""
         with self._wlock:
             table = "episodes_fts" if tier == "curated" else "episodes_bulk_fts"
-            base = (f"SELECT {self._EP_COLS}, "
-                    f"bm25({table}, 2.0, 1.0, 0.6) AS bm "
-                    f"FROM {table} f JOIN episodes e ON e.id = f.rowid "
-                    f"WHERE {table} MATCH ?")
             extra, params_tail = "", []
             if kind:
                 extra += " AND e.kind = ?"; params_tail.append(kind)
@@ -449,13 +549,34 @@ class VivaMem:
                 extra += " AND e.ts >= ?"; params_tail.append(since_ts)
             if session_id:
                 extra += " AND e.session_id = ?"; params_tail.append(session_id)
-            sql = base + extra + " ORDER BY bm LIMIT ?"
+            sql = (f"SELECT {self._EP_COLS}, bm25({table}, 2.0, 1.0, 0.6) AS bm "
+                   f"FROM {table} f JOIN episodes e ON e.id = f.rowid "
+                   f"WHERE {table} MATCH ?{extra} ORDER BY bm LIMIT ?")
+            bcon = self._bulk_con() if tier == "bulk" else None
+            bsql = (f"SELECT {self._EP_COLS}, "
+                    f"bm25(bulk_episodes_fts, 2.0, 1.0, 0.6) AS bm "
+                    f"FROM bulk_episodes_fts f JOIN bulk_episodes e ON e.id = f.rowid "
+                    f"WHERE bulk_episodes_fts MATCH ?{extra} ORDER BY bm LIMIT ?")
             for mode in ("and", "or"):
                 q = _rank.fts_query(query, mode)
                 try:
                     rows = self.con.execute(sql, [q] + params_tail + [limit]).fetchall()
                 except sqlite3.OperationalError:
                     rows = []
+                if bcon is not None:
+                    try:
+                        brows = bcon.execute(
+                            bsql, [q] + params_tail + [limit]).fetchall()
+                    except sqlite3.OperationalError:
+                        brows = []
+                    if brows:
+                        by_id = {r["id"]: r for r in rows}
+                        for br in brows:
+                            if br["id"] not in by_id:
+                                by_id[br["id"]] = br
+                        rows = sorted(
+                            by_id.values(),
+                            key=lambda r: (r["bm"], -r["id"]))[:limit]
                 if len(rows) >= 20 or mode == "or":
                     return rows, mode
             return [], "or"
@@ -670,9 +791,23 @@ class VivaMem:
             filtered_total = sum(raw_counts.values()) - sum(
                 len(rows) for rows in lists.values())
 
-            idf = _rank.idf_profile(self.con, _rank.tokens(query),
-                                    "episodes_fts" if tier == "curated"
-                                    else "episodes_bulk_fts")
+            idf_con, idf_tbl = self.con, (
+                "episodes_fts" if tier == "curated" else "episodes_bulk_fts")
+            if tier == "bulk":
+                bcon = self._bulk_con()
+                if bcon is not None:
+                    try:
+                        n_hot = self.con.execute(
+                            "SELECT COUNT(*) FROM episodes_bulk_fts_docsize"
+                        ).fetchone()[0]
+                        n_arch = bcon.execute(
+                            "SELECT COUNT(*) FROM bulk_episodes_fts_docsize"
+                        ).fetchone()[0]
+                        if n_arch > n_hot:
+                            idf_con, idf_tbl = bcon, "bulk_episodes_fts"
+                    except sqlite3.OperationalError:
+                        pass
+            idf = _rank.idf_profile(idf_con, _rank.tokens(query), idf_tbl)
             weights = _rank.adaptive_weights(idf)
             if mode == "or":
                 # Fallback disgiuntivo: il pool e' dominato da match su un termine
@@ -807,24 +942,44 @@ class VivaMem:
         f = filters or RecallFilters()
         have = {r.id for r in top}
         extra: list[RecallResult] = []
+        bcon = self._bulk_con() if f.tier == "bulk" else None
         for r in top:
             row = self.con.execute(
                 "SELECT session_id FROM episodes WHERE id=?", (r.id,)).fetchone()
+            if not row and bcon is not None:
+                try:
+                    row = bcon.execute(
+                        "SELECT session_id FROM bulk_episodes WHERE id=?",
+                        (r.id,)).fetchone()
+                except sqlite3.OperationalError:
+                    row = None
             sid = row["session_id"] if row else None
             if not sid:
                 continue
             for op, order in ((("<", "DESC")), ((">", "ASC"))):
-                sql = (f"SELECT {self._EP_COLS} FROM episodes e "
-                       f"WHERE e.session_id=? AND e.id {op} ? AND e.tier=?")
+                cond = "WHERE e.session_id=? AND e.id " + op + " ? AND e.tier=?"
                 params: list = [sid, r.id, f.tier]
                 if f.agent:
-                    sql += " AND e.agent=?"; params.append(f.agent)
+                    cond += " AND e.agent=?"; params.append(f.agent)
                 if f.since_ts:
-                    sql += " AND e.ts>=?"; params.append(f.since_ts)
+                    cond += " AND e.ts>=?"; params.append(f.since_ts)
                 if f.kind and not any_kind:
-                    sql += " AND e.kind=?"; params.append(f.kind)
-                sql += f" ORDER BY e.id {order} LIMIT 1"
+                    cond += " AND e.kind=?"; params.append(f.kind)
+                sql = f"SELECT {self._EP_COLS} FROM episodes e {cond} ORDER BY e.id {order} LIMIT 1"
                 nb = self.con.execute(sql, params).fetchone()
+                if bcon is not None:
+                    try:
+                        bsql = (f"SELECT {self._EP_COLS} FROM bulk_episodes e "
+                                f"{cond} ORDER BY e.id {order} LIMIT 1")
+                        bnb = bcon.execute(bsql, params).fetchone()
+                        if bnb and (
+                            not nb
+                            or (order == "DESC" and bnb["id"] > nb["id"])
+                            or (order == "ASC" and bnb["id"] < nb["id"])
+                        ):
+                            nb = bnb
+                    except sqlite3.OperationalError:
+                        pass
                 if nb and nb["id"] not in have and f.eligible(nb, scope_only=any_kind):
                     have.add(nb["id"])
                     extra.append(RecallResult(
@@ -934,15 +1089,48 @@ class VivaMem:
 
     def get_episode(self, episode_id: int) -> Optional[dict]:
         with self._wlock:
+            bcon = self._bulk_con()
             r = self.con.execute("SELECT * FROM episodes WHERE id=?",
                                  (episode_id,)).fetchone()
+            if not r and bcon is not None:
+                try:
+                    r = bcon.execute(
+                        "SELECT * FROM bulk_episodes WHERE id=?",
+                        (episode_id,)).fetchone()
+                except sqlite3.OperationalError:
+                    r = None
             if not r:
                 return None
             out = dict(r)
-            out["continuations"] = [x[0] for x in self.con.execute(
-                "SELECT id FROM episodes WHERE parent_episode_id=? ORDER BY id",
-                (episode_id,))]
+            conts = {x[0] for x in self.con.execute(
+                "SELECT id FROM episodes WHERE parent_episode_id=?",
+                (episode_id,))}
+            if bcon is not None:
+                try:
+                    conts.update(x[0] for x in bcon.execute(
+                        "SELECT id FROM bulk_episodes WHERE parent_episode_id=?",
+                        (episode_id,)))
+                except sqlite3.OperationalError:
+                    pass
+            out["continuations"] = sorted(conts)
             return out
+
+    def bulk_episode_exists(self, session_id: str, sha: str) -> bool:
+        """Verifica idempotenza dedup tra DB caldo e bulk_archive.db."""
+        with self._wlock:
+            if self.con.execute(
+                    "SELECT 1 FROM episodes WHERE session_id=? AND content_sha=? LIMIT 1",
+                    (session_id, sha)).fetchone():
+                return True
+            bcon = self._bulk_con()
+            if bcon is not None:
+                try:
+                    return bool(bcon.execute(
+                        "SELECT 1 FROM bulk_episodes WHERE session_id=? "
+                        "AND content_sha=? LIMIT 1", (session_id, sha)).fetchone())
+                except sqlite3.OperationalError:
+                    return False
+            return False
 
     def get_episodes(self, ids: list[int], total_max_chars: int = 8000,
                      per_item_max_chars: int = 0) -> dict:
@@ -1000,14 +1188,37 @@ class VivaMem:
             else:
                 where, params = "agent=? AND session_id IS NULL", [anchor["agent"]]
                 basis = "agent_adjacent"
-            prev = self.con.execute(
+            prev = list(self.con.execute(
                 f"SELECT id, ts, agent, kind, content FROM episodes WHERE {where} "
                 f"AND id < ? ORDER BY id DESC LIMIT ?", params + [anchor_id, before]
-            ).fetchall()
-            nxt = self.con.execute(
+            ).fetchall())
+            nxt = list(self.con.execute(
                 f"SELECT id, ts, agent, kind, content FROM episodes WHERE {where} "
                 f"AND id > ? ORDER BY id ASC LIMIT ?", params + [anchor_id, after]
-            ).fetchall()
+            ).fetchall())
+            bcon = self._bulk_con()
+            if bcon is not None:
+                try:
+                    bprev = bcon.execute(
+                        f"SELECT id, ts, agent, kind, content FROM bulk_episodes "
+                        f"WHERE {where} AND id < ? ORDER BY id DESC LIMIT ?",
+                        params + [anchor_id, before]).fetchall()
+                    bnxt = bcon.execute(
+                        f"SELECT id, ts, agent, kind, content FROM bulk_episodes "
+                        f"WHERE {where} AND id > ? ORDER BY id ASC LIMIT ?",
+                        params + [anchor_id, after]).fetchall()
+                    if bprev:
+                        pm = {r["id"]: r for r in prev}
+                        for r in bprev:
+                            pm.setdefault(r["id"], r)
+                        prev = sorted(pm.values(), key=lambda r: -r["id"])[:before]
+                    if bnxt:
+                        nm = {r["id"]: r for r in nxt}
+                        for r in bnxt:
+                            nm.setdefault(r["id"], r)
+                        nxt = sorted(nm.values(), key=lambda r: r["id"])[:after]
+                except sqlite3.OperationalError:
+                    pass
 
             def row(r, ctx):
                 c = " ".join(r["content"].split())
@@ -1399,6 +1610,90 @@ class VivaMem:
                 fam.add(r[0])
         return sorted(fam)
 
+    def recall_lessons(self, query: str, agent: str | None = None,
+                       limit: int = 3,
+                       include_candidates: bool = False) -> list[dict]:
+        """Recupero dinamico delle lezioni rilevanti per la query/task via
+        lessons_fts (migrazione 008). Lettura pura: non scrive shown_count
+        (obbligatorio per test_compiler.test_purity). Isola gli scope privati
+        degli altri agenti mantenendo global e tutti gli scope di dominio."""
+        qtok = _rank.tokens(query)
+        if not qtok or limit <= 0:
+            return []
+        with self._wlock:
+            has_fts = self.con.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='lessons_fts'"
+            ).fetchone()[0]
+            if not has_fts:
+                return []
+            cand = "" if include_candidates else "AND l.candidate=0 "
+            excl_sql, excl_params = "", []
+            ag_norm = (agent or "").strip().lower()
+            if ag_norm and ag_norm != "unknown":
+                agent_scopes = set(KNOWN_AGENT_SCOPES)
+                for r in self.con.execute(
+                        "SELECT scope_norm FROM scopes WHERE kind='agent'"):
+                    if r[0]:
+                        agent_scopes.add(r[0].strip().lower())
+                excluded = sorted(agent_scopes - {ag_norm})
+                if excluded:
+                    ph = ",".join("?" * len(excluded))
+                    excl_sql = ("AND COALESCE(l.scope_norm, LOWER(TRIM(l.scope))) "
+                                f"NOT IN ({ph}) ")
+                    excl_params = excluded
+            pool_limit = max(limit * 6, 20)
+            sql = (f"SELECT l.id, l.scope, l.scope_norm, l.lesson, l.used_count, "
+                   f"l.shown_count, l.source_episode_id, "
+                   f"bm25(lessons_fts, 2.0, 1.0) AS bm "
+                   f"FROM lessons_fts f JOIN lessons l ON l.id = f.rowid "
+                   f"WHERE lessons_fts MATCH ? AND l.active=1 {cand}{excl_sql}"
+                   f"ORDER BY bm LIMIT ?")
+            seen: dict[int, Any] = {}
+            for mode in ("and", "or"):
+                q = _rank.fts_query(query, mode)
+                if q == '""':
+                    continue
+                try:
+                    rows = self.con.execute(
+                        sql, [q] + excl_params + [pool_limit]).fetchall()
+                except sqlite3.OperationalError:
+                    rows = []
+                for r in rows:
+                    if r["id"] not in seen:
+                        seen[r["id"]] = r
+                if len(seen) >= limit and mode == "and":
+                    break
+            if not seen:
+                return []
+            scored = []
+            for r in seen.values():
+                text = f"{r['scope']} {r['lesson']}"
+                cov = _rank.coverage(text, qtok)
+                matched = round(cov * len(qtok))
+                snorm = (r["scope_norm"] or r["scope"] or "").strip().lower()
+                scope_parts = {p for p in snorm.replace("-", " ").split() if len(p) >= 4}
+                scope_exact = (snorm in qtok) or any(t in scope_parts for t in qtok)
+                if not (cov >= 0.5 or (matched >= 2 and cov >= 0.25)
+                        or (scope_exact and matched >= 1 and len(qtok) <= 4)):
+                    continue
+                scored.append((
+                    -round(cov, 3),
+                    -min(int(r["used_count"] or 0), 5),
+                    round(float(r["bm"]), 4),
+                    int(r["id"]),
+                    {
+                        "id": int(r["id"]),
+                        "scope": r["scope"],
+                        "lesson": r["lesson"],
+                        "used_count": int(r["used_count"] or 0),
+                        "shown_count": int(r["shown_count"] or 0),
+                        "coverage": round(cov, 3),
+                        "source_episode_id": r["source_episode_id"],
+                    },
+                ))
+            scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            return [x[4] for x in scored[:limit]]
+
     def lesson_used(self, lesson_id: int, episode_id: int | None = None) -> dict:
         """Segnale di UTILITA' reale, l'unico che conta per tenere viva una
         lezione. Deve essere dichiarato esplicitamente: e' l'equivalente povero
@@ -1490,6 +1785,18 @@ class VivaMem:
                 return rows
             now = time.time()
             return [r for r in rows if not (r["expires_at"] and r["expires_at"] < now)]
+
+    def prune_expired_state(self, grace_days: float = 30.0) -> int:
+        """Remove working-state keys whose expires_at is older than grace_days.
+        Preserves TSK-05: recently expired keys stay visible and counted in
+        health until the grace window elapses."""
+        cutoff = time.time() - max(0.0, float(grace_days)) * 86400
+        with self.write():
+            cur = self.con.execute(
+                "DELETE FROM agent_state "
+                "WHERE expires_at IS NOT NULL AND expires_at < ?",
+                (cutoff,))
+            return int(cur.rowcount or 0)
 
     # ------------------------------------------------- task lifecycle (TSK)
 
@@ -1767,7 +2074,7 @@ class VivaMem:
         """Compone STATE senza scrivere nulla (funzione pura, salvo mark_shown=True).
 
         Cambia l'ordinamento, che era il vero collo di bottiglia: era
-        `ORDER BY pinned DESC, s.name ASC` e con 265 fatti pinnati su 446 il
+        `ORDER BY pinned DESC, s.name ASC` e con centinaia di fatti pinnati il
         criterio effettivo diventava l'alfabeto. Il file reale si fermava su
         "Home Router Wi-Fi", sei righe su 24 erano la stessa entita', e nessuna
         riga diceva che c'erano altri 422 fatti.
@@ -1906,6 +2213,13 @@ class VivaMem:
                 "SELECT COUNT(*) c FROM episodes WHERE tier='curated'").fetchone()["c"]
             n_bulk = self.con.execute(
                 "SELECT COUNT(*) c FROM episodes WHERE tier='bulk'").fetchone()["c"]
+            bcon = self._bulk_con()
+            if bcon is not None:
+                try:
+                    n_bulk += bcon.execute(
+                        "SELECT COUNT(*) FROM bulk_episodes").fetchone()[0]
+                except sqlite3.OperationalError:
+                    pass
             lines.append(f"_Archivio: {n_ep} episodi curati + {n_bulk} dump "
                          f"(mai compattati), {total_facts} fatti attivi._")
             return "\n".join(lines)
@@ -2227,6 +2541,17 @@ class VivaMem:
                 "SELECT id, ts FROM episodes WHERE agent='sleep-cycle' AND tier='bulk' "
                 "AND kind='event' AND (',' || tags || ',') LIKE '%,sleep-report,%' "
                 "ORDER BY id DESC LIMIT 1").fetchone()
+            if not last_report:
+                bcon = self._bulk_con()
+                if bcon is not None:
+                    try:
+                        last_report = bcon.execute(
+                            "SELECT id, ts FROM bulk_episodes "
+                            "WHERE agent='sleep-cycle' AND tier='bulk' "
+                            "AND kind='event' AND (',' || tags || ',') LIKE '%,sleep-report,%' "
+                            "ORDER BY id DESC LIMIT 1").fetchone()
+                    except sqlite3.OperationalError:
+                        last_report = None
 
             alerts = self._build_alerts(
                 lag, legacy_unknown, contradictions, expired, pending, proposals, cursor, max_ep)
@@ -2353,15 +2678,229 @@ class VivaMem:
                             if stored else None}
             return out
 
+    def archive_bulk(self, older_than_days: float = 7.0, vacuum: bool = True,
+                     batch_size: int = 1000) -> dict:
+        """Sposta gli episodi tier='bulk' piu' vecchi di `older_than_days` nel DB
+        compagno `bulk_archive.db`, dopo verifica SHA-256 + integrity_check.
+
+        Non archivia mai righe referenziate da fatti, lezioni, verifiche,
+        consolidamento, proposte, indici semantici o figli curati, ne' l'ultimo
+        sleep-report. Inserisce un episodio audit curato prima del DELETE cosi'
+        MAX(id) nel DB caldo resta strettamente maggiore di ogni ID archiviato."""
+        with self._wlock:
+            if not self.bulk_db_path:
+                return {"archived": 0, "reason": "in-memory DB non archiviabile"}
+            days = float(older_than_days)
+            cutoff_ts = time.time() - days * 86400.0
+            try:
+                self.con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except Exception:
+                pass
+            hot_before_kb = (
+                round(Path(self.db_path).stat().st_size / 1024, 1)
+                if Path(self.db_path).exists() else 0.0
+            )
+            protected: set[int] = set()
+            ref_queries = [
+                "SELECT DISTINCT source_episode_id FROM edges WHERE source_episode_id IS NOT NULL",
+                "SELECT DISTINCT episode_id FROM edge_support",
+                "SELECT DISTINCT source_episode_id FROM lessons WHERE source_episode_id IS NOT NULL",
+                "SELECT DISTINCT episode_id FROM episode_verifications",
+                "SELECT DISTINCT episode_id FROM episode_consolidation",
+                "SELECT DISTINCT source_episode_id FROM fact_proposals WHERE source_episode_id IS NOT NULL",
+                ("SELECT DISTINCT parent_episode_id FROM episodes "
+                 "WHERE parent_episode_id IS NOT NULL "
+                 "AND (tier='curated' OR ts >= ?)"),
+            ]
+            for idx, rq in enumerate(ref_queries):
+                params = (cutoff_ts,) if idx == len(ref_queries) - 1 else ()
+                for r in self.con.execute(rq, params):
+                    if r[0] is not None:
+                        protected.add(int(r[0]))
+            if self.con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type IN ('table','view') AND name='episode_chunk_meta'"
+            ).fetchone()[0]:
+                for r in self.con.execute("SELECT DISTINCT episode_id FROM episode_chunk_meta"):
+                    if r[0] is not None:
+                        protected.add(int(r[0]))
+            latest_rep = self.con.execute(
+                "SELECT id FROM episodes WHERE agent='sleep-cycle' AND tier='bulk' "
+                "AND kind='event' AND (',' || tags || ',') LIKE '%,sleep-report,%' "
+                "ORDER BY id DESC LIMIT 1").fetchone()
+            if latest_rep:
+                protected.add(int(latest_rep[0]))
+
+            cand_rows = self.con.execute(
+                "SELECT id, ts, agent, kind, content, tags, importance, "
+                "access_count, last_access, tier, header, source_kind, trust, "
+                "session_id, content_sha, parent_episode_id "
+                "FROM episodes WHERE tier='bulk' AND ts < ? ORDER BY id ASC",
+                (cutoff_ts,)).fetchall()
+            eligible = [r for r in cand_rows if int(r["id"]) not in protected]
+            skipped_ref = len(cand_rows) - len(eligible)
+            if not eligible:
+                bcon = self._bulk_con()
+                arch_kb = (
+                    round(Path(self.bulk_db_path).stat().st_size / 1024, 1)
+                    if Path(self.bulk_db_path).exists() else 0.0
+                )
+                return {
+                    "archived": 0,
+                    "skipped_referenced": skipped_ref,
+                    "older_than_days": days,
+                    "hot_size_kb_before": hot_before_kb,
+                    "hot_size_kb_after": hot_before_kb,
+                    "bulk_archive_kb": arch_kb,
+                    "bulk_db_path": self.bulk_db_path,
+                    "archived_total": (
+                        bcon.execute("SELECT COUNT(*) FROM bulk_episodes").fetchone()[0]
+                        if bcon is not None else 0
+                    ),
+                }
+
+            bcon = self._bulk_con(create=True)
+            assert bcon is not None
+            cols = ("id, ts, agent, kind, content, tags, importance, access_count, "
+                    "last_access, tier, header, source_kind, trust, session_id, "
+                    "content_sha, parent_episode_id")
+            ins_sql = (f"INSERT OR IGNORE INTO bulk_episodes ({cols}) "
+                       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            bsz = max(50, int(batch_size))
+            for i in range(0, len(eligible), bsz):
+                chunk = eligible[i:i + bsz]
+                bcon.execute("BEGIN IMMEDIATE")
+                try:
+                    bcon.executemany(
+                        ins_sql,
+                        [
+                            (
+                                r["id"], r["ts"], r["agent"], r["kind"], r["content"],
+                                r["tags"], r["importance"], r["access_count"],
+                                r["last_access"], r["tier"], r["header"],
+                                r["source_kind"], r["trust"], r["session_id"],
+                                r["content_sha"] or content_sha(r["content"]),
+                                r["parent_episode_id"],
+                            )
+                            for r in chunk
+                        ],
+                    )
+                    bcon.execute("COMMIT")
+                except Exception:
+                    try:
+                        bcon.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                    raise
+
+            # Verifica integrita' e parita' SHA-256 bit-a-bit prima di toccare il DB caldo.
+            for i in range(0, len(eligible), bsz):
+                chunk = eligible[i:i + bsz]
+                expected = {int(r["id"]): content_sha(r["content"]) for r in chunk}
+                ph = ",".join("?" * len(expected))
+                got_rows = bcon.execute(
+                    f"SELECT id, content FROM bulk_episodes WHERE id IN ({ph})",
+                    list(expected.keys())).fetchall()
+                if len(got_rows) != len(expected):
+                    raise RuntimeError(
+                        f"bulk_archive verification failed: expected {len(expected)} rows, "
+                        f"got {len(got_rows)}")
+                for gr in got_rows:
+                    gid = int(gr["id"])
+                    if content_sha(gr["content"]) != expected[gid]:
+                        raise RuntimeError(
+                            f"bulk_archive SHA-256 mismatch for episode id={gid}")
+            ic_arch = bcon.execute("PRAGMA integrity_check").fetchone()[0]
+            if ic_arch != "ok":
+                raise RuntimeError(f"bulk_archive integrity_check failed: {ic_arch}")
+            bcon.execute("INSERT INTO bulk_episodes_fts(bulk_episodes_fts) VALUES('integrity-check')")
+
+            arch_ids = [int(r["id"]) for r in eligible]
+            min_id, max_id = arch_ids[0], arch_ids[-1]
+            with self.write():
+                audit_id = self.remember(
+                    f"[bulk-archive] Archiviati {len(arch_ids)} episodi bulk "
+                    f"(oltre {days:g}g) in {Path(self.bulk_db_path).name}; "
+                    f"ids {min_id}..{max_id}.",
+                    agent="sleep-cycle", kind="decision",
+                    tags=["bulk-archive"], importance=0.4)
+                prev_unlock = (self.con.execute(
+                    "SELECT value FROM meta WHERE key='unlock_delete'").fetchone() or ["0"])[0]
+                self.con.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES ('unlock_delete', '1')")
+                try:
+                    for i in range(0, len(arch_ids), 500):
+                        sub = arch_ids[i:i + 500]
+                        ph = ",".join("?" * len(sub))
+                        self.con.execute(f"DELETE FROM episodes WHERE id IN ({ph})", sub)
+                finally:
+                    self.con.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('unlock_delete', ?)",
+                        (prev_unlock if prev_unlock == "1" else "0",))
+                self.con.execute(
+                    "INSERT INTO episodes_bulk_fts(episodes_bulk_fts) VALUES('rebuild')")
+
+            if vacuum:
+                self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                self.con.execute("VACUUM")
+                self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                bcon.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+            ic_hot = self.con.execute("PRAGMA integrity_check").fetchone()[0]
+            if ic_hot != "ok":
+                raise RuntimeError(f"hot DB integrity_check failed after archive_bulk: {ic_hot}")
+            fk_issues = self.con.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"hot DB foreign_key_check failed: {len(fk_issues)} rows")
+
+            hot_after_kb = (
+                round(Path(self.db_path).stat().st_size / 1024, 1)
+                if Path(self.db_path).exists() else 0.0
+            )
+            arch_kb = (
+                round(Path(self.bulk_db_path).stat().st_size / 1024, 1)
+                if Path(self.bulk_db_path).exists() else 0.0
+            )
+            return {
+                "archived": len(arch_ids),
+                "skipped_referenced": skipped_ref,
+                "audit_episode_id": audit_id,
+                "id_range": [min_id, max_id],
+                "older_than_days": days,
+                "vacuumed": bool(vacuum),
+                "hot_size_kb_before": hot_before_kb,
+                "hot_size_kb_after": hot_after_kb,
+                "bulk_archive_kb": arch_kb,
+                "bulk_db_path": self.bulk_db_path,
+                "archived_total": bcon.execute(
+                    "SELECT COUNT(*) FROM bulk_episodes").fetchone()[0],
+            }
+
     def stats(self) -> dict:
         with self._wlock:
             q = lambda s: self.con.execute(s).fetchone()[0]
+            bulk_hot = q("SELECT COUNT(*) FROM episodes WHERE tier='bulk'")
+            bulk_arch = 0
+            arch_kb = 0.0
+            bcon = self._bulk_con()
+            if bcon is not None:
+                try:
+                    bulk_arch = bcon.execute(
+                        "SELECT COUNT(*) FROM bulk_episodes").fetchone()[0]
+                    bp = Path(self.bulk_db_path)
+                    if bp.exists():
+                        arch_kb = round(bp.stat().st_size / 1024, 1)
+                except sqlite3.OperationalError:
+                    pass
             return {
                 "db_path": self.db_path,
                 "db_size_kb": round(Path(self.db_path).stat().st_size / 1024, 1),
                 "schema_version": q("PRAGMA user_version"),
                 "episodes_curated": q("SELECT COUNT(*) FROM episodes WHERE tier='curated'"),
-                "episodes_bulk": q("SELECT COUNT(*) FROM episodes WHERE tier='bulk'"),
+                "episodes_bulk": bulk_hot + bulk_arch,
+                "episodes_bulk_hot": bulk_hot,
+                "episodes_bulk_archived": bulk_arch,
+                "bulk_archive_kb": arch_kb,
                 "facts_active": q("SELECT COUNT(*) FROM edges WHERE invalid_at IS NULL AND expired_at IS NULL"),
                 "facts_historical": q("SELECT COUNT(*) FROM edges WHERE invalid_at IS NOT NULL OR expired_at IS NOT NULL"),
                 "facts_pinned": q("SELECT COUNT(*) FROM edges WHERE pinned=1 AND invalid_at IS NULL"),

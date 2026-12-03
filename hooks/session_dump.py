@@ -344,10 +344,7 @@ def _commit_segment(mem, *, session_id: str, transcript_path: str, agent: str,
                 (session_id, agent, transcript_path, str(dest), now, now))
         for c in chunks:
             sha = content_sha(c)
-            dup = mem.con.execute(
-                "SELECT 1 FROM episodes WHERE session_id=? AND content_sha=? LIMIT 1",
-                (session_id, sha)).fetchone()
-            if dup:
+            if mem.bulk_episode_exists(session_id, sha):
                 continue
             mem.remember_ex(c, agent=agent, kind="event",
                             tags=["session-dump", "transcript-chunk"],

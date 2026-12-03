@@ -398,8 +398,16 @@ def _backfill_006(con: sqlite3.Connection) -> dict:
             "content_sha_backfilled": sha}
 
 
+def _backfill_008(con: sqlite3.Connection) -> dict:
+    """Popola e verifica l'indice FTS5 sulle lezioni esistenti."""
+    con.execute("INSERT INTO lessons_fts(lessons_fts) VALUES('rebuild')")
+    con.execute("INSERT INTO lessons_fts(lessons_fts) VALUES('integrity-check')")
+    return {"lessons_fts": con.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0]}
+
+
 BACKFILLS = {1: _backfill_001, 2: _backfill_002, 3: _backfill_003,
-             4: _backfill_004, 5: _backfill_005, 6: _backfill_006}
+             4: _backfill_004, 5: _backfill_005, 6: _backfill_006,
+             8: _backfill_008}
 
 
 # ------------------------------------------------------------------ runner

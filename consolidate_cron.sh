@@ -1,8 +1,15 @@
 #!/bin/zsh
 # VivaMem sleep cycle notturno (fase 1 deterministica + fase 2 LLM su CLI
-# abbonamento). Non tocca mai gli episodi raw. Vedi DESIGN_4.md.
+# abbonamento). Non tocca mai gli episodi raw.
 export PATH="/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin:${HOME}/.local/bin:${HOME}/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-ts="$(date '+%Y-%m-%d %H:%M:%S')"
+if [ -S "$HOME/.vivamem/embed.sock" ]; then
+  export VIVAMEM_EMBED_SOCKET="$HOME/.vivamem/embed.sock"
+fi
 BASE="${VIVAMEM_HOME:-$HOME/vivamem}"
+LOG="$BASE/consolidate.log"
+if [ -f "$LOG" ] && [ "$(($(wc -c < "$LOG")))" -gt 1048576 ]; then
+  mv -f "$LOG" "$LOG.1"
+fi
+ts="$(date '+%Y-%m-%d %H:%M:%S')"
 out="$(cd "$BASE" && ./.venv/bin/python sleep.py --nightly 2>&1)"
-echo "[$ts] $out" >> "$BASE/consolidate.log"
+echo "[$ts] $out" >> "$LOG"

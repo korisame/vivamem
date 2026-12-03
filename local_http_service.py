@@ -13,14 +13,18 @@ import secrets
 # remaining environment before importing the MCP/runtime application packages.
 if __name__ == "__main__":
     account = pwd.getpwuid(os.getuid())
-    os.environ.clear()
-    os.environ.update({
+    env_clean = {
         "HOME": account.pw_dir,
         "USER": account.pw_name,
         "LOGNAME": account.pw_name,
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
         "VIVAMEM_NAMESPACE": "codex",
-    })
+    }
+    sock = os.path.join(account.pw_dir, ".vivamem", "embed.sock")
+    if os.path.exists(sock):
+        env_clean["VIVAMEM_EMBED_SOCKET"] = sock
+    os.environ.clear()
+    os.environ.update(env_clean)
 
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import PlainTextResponse
@@ -39,18 +43,40 @@ class LocalBearerAuth:
         self.token = token.encode("ascii")
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            headers = dict(scope.get("headers", []))
-            raw = headers.get(b"authorization", b"")
-            scheme, _, supplied = raw.partition(b" ")
-            if scheme.lower() != b"bearer" or not secrets.compare_digest(supplied, self.token):
-                response = PlainTextResponse(
-                    "Authentication required", status_code=401,
-                    headers={"WWW-Authenticate": 'Bearer realm="vivamem-local"'},
-                )
-                await response(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers", []))
+        raw = headers.get(b"authorization", b"")
+        scheme, _, supplied = raw.partition(b" ")
+        if scheme.lower() != b"bearer" or not secrets.compare_digest(supplied, self.token):
+            response = PlainTextResponse(
+                "Authentication required", status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="vivamem-local"'},
+            )
+            await response(scope, receive, send)
+            return
+
+        started = False
+        completed = False
+
+        async def tracked_send(message):
+            nonlocal started, completed
+            mtype = message.get("type")
+            if mtype == "http.response.start":
+                started = True
+            elif mtype == "http.response.body" and not message.get("more_body", False):
+                completed = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked_send)
+        finally:
+            if started and not completed:
+                try:
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                except Exception:
+                    pass
 
 
 def main() -> None:

@@ -89,12 +89,12 @@ class BudgetError(ValueError):
 # ----------------------------------------------------------------- config
 
 # Per-section quotas at budget_total=15000; scaled proportionally otherwise.
-# CMP-07: `task_facts` (s4b) carved out of `recall` (5000 -> 4400).
+# CMP-07: `task_facts` (s4b) & `task_lessons` (s4c) carved out of `recall`.
 DEFAULTS: dict[str, Any] = {
     "budget_total": 15000,
     "budgets": {"protocol": 1500, "lessons": 1500, "facts": 1700, "state": 800,
-                "task": 1000, "task_facts": 600, "recall": 4400, "turns": 3000,
-                "recite": 100},
+                "task": 1000, "task_facts": 600, "task_lessons": 400,
+                "recall": 4000, "turns": 3000, "recite": 100},
     "recall_k": 40,            # max candidates considered
     "recall_item_chars": 500,  # per-item content cap in s5
     "turn_item_chars": 2000,   # per-item content cap in s6
@@ -195,7 +195,7 @@ class CompiledContext:
 # Order in which sections give up items when the rendered total exceeds the
 # budget (CMP-03, extended by the parent to EVERY section): volatile first,
 # then stable, protocol last and never below its head line.
-_TRIM_ORDER = ("s5 recall", "s6 turns", "s4b task facts", "s4 task",
+_TRIM_ORDER = ("s5 recall", "s6 turns", "s4c task lessons", "s4b task facts", "s4 task",
                "s2 lessons", "s3 facts", "s3b state", "s7 recite", "s1 protocol")
 _TASK_ID_RE = re.compile(r"\btask[_ ]?id\s*[:=]\s*([\w\-.]+)", re.I)
 
@@ -298,6 +298,28 @@ class ContextCompiler:
         """, fam + actp).fetchall()
         return [(self._fact_line(f), f["id"]) for f in rows
                 if f["id"] not in exclude]
+
+    def _items_task_lessons(self, agent: str, task: str, query: str) -> list[tuple[str, Any]]:
+        """Lezioni pertinenti al task/query correnti (s4c, volatile): rende
+        raggiungibili anche lezioni di dominio fuori dalle top statiche di s2."""
+        queries = [q.strip() for q in (query or "", task or "") if q and q.strip()]
+        if not queries:
+            return []
+        merged: list[dict] = []
+        seen_ids: set[int] = set()
+        for q in queries:
+            for r in self.mem.recall_lessons(q, agent=agent, limit=5):
+                if r["id"] not in seen_ids:
+                    seen_ids.add(r["id"])
+                    merged.append(r)
+        cap = max(240, _core.STATE_LESSON_CHARS)
+        out: list[tuple[str, Any]] = []
+        for r in merged[:5]:
+            t = " ".join(str(r["lesson"]).split())
+            if len(t) > cap:
+                t = t[:cap].rsplit(" ", 1)[0] + "..."
+            out.append((f"- [L{r['id']}|{r['scope']}] {t}", f"L{r['id']}"))
+        return out
 
     def _items_state(self, agent: str) -> tuple[list[tuple[str, Any]], list]:
         """Working state (c3, D7): per-agent keys, sorted, stale-marked (D9).
@@ -403,6 +425,7 @@ class ContextCompiler:
             # s4b esclude i fatti RESI in s3 (non tutti i candidati): si calcola
             # una volta sui candidati dell'entita' e si filtra dopo il fit di s3.
             task_fact_items = self._items_task_facts(task_text, query or "", set())
+            task_lesson_items = self._items_task_lessons(agent, task_text, query or "")
             # (label, quota_key, items, pointer_fn, keep_newest)
             spec = [
                 ("s1 protocol", "protocol", self._items_protocol(agent), None, False),
@@ -415,6 +438,8 @@ class ContextCompiler:
                 ("s4 task", "task", task_lines, None, False),
                 ("s4b task facts", "task_facts", task_fact_items,
                  lambda n: f"(+{n} more task facts: memory_get_facts(subject))", False),
+                ("s4c task lessons", "task_lessons", task_lesson_items,
+                 lambda n: f"(+{n} more task lessons: memory_get_lessons())", False),
                 ("s5 recall", "recall",
                  self._items_recall(query) if query else [],
                  lambda n: f'(+{n} more: memory_recall("{_q(query)}"))', False),
@@ -443,6 +468,9 @@ class ContextCompiler:
                 for label, qkey, items, pointer, keep_newest in spec:
                     if label == "s4b task facts":
                         shown = set(sources.get("s3 facts", []))
+                        items = [it for it in items if it[1] not in shown]
+                    elif label == "s4c task lessons":
+                        shown = set(sources.get("s2 lessons", []))
                         items = [it for it in items if it[1] not in shown]
                     cap = quota[qkey] + max(0, pool)
                     # CMP-05: header reserve measured on the real header shape

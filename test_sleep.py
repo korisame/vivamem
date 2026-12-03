@@ -265,12 +265,64 @@ def test_no_runner(tmp):
         sleep_mod.get_runner = orig
 
 
+def test_phase2_condense_and_expired_prune(tmp):
+    print("\n[7] Phase 2 condenses 161..320 char values & Phase 1 prunes stale expired state")
+    mem, sc = fresh(tmp)
+    ep = mem.remember(
+        "Regola gestione app macOS verificata con dettagli operativi completi.",
+        agent="antigravity", kind="decision", importance=0.9)
+    val_185 = (
+        "After verified work, quit a macOS app opened by an agent only if it "
+        "was not already open and owner is not using it in the foreground; "
+        "otherwise preserve it and restore prior visibility."
+    )
+    assert len(val_185) == 185, len(val_185)
+    val_400 = "x " * 200
+    payload = json.dumps({
+        "proposed_edges": [
+            {"source": "Policy App", "relation": "POLICY", "value": val_185,
+             "target": None, "confidence": 0.99, "source_episode_id": ep},
+            {"source": "Blob Troppo Lungo", "relation": "NOTE", "value": val_400,
+             "target": None, "confidence": 0.9, "source_episode_id": ep},
+        ],
+        "proposed_lessons": [],
+        "contradictions": [],
+        "merge_judgments": [],
+    })
+    rep2 = sc.phase2(runner=MockRunner(payload))
+    check("phase2 stores condensed 185-char value (edges==1)",
+          rep2["edges"] == 1, str(rep2))
+    facts = mem.get_facts("Policy App")
+    check("condensed value <= 160 chars ending with '...'",
+          len(facts) == 1 and len(facts[0]["object"]) <= 160
+          and facts[0]["object"].endswith("..."), str(facts))
+    check("runaway 400-char blob still rejected by gate",
+          len(rep2["skipped"]) == 1 and mem.get_facts("Blob Troppo Lungo") == [],
+          str(rep2["skipped"]))
+
+    # Expired agent_state grace window (TSK-05) + 30-day pruning in phase1
+    mem.update_state("codex", "recent_exp", "val-recent", ttl_days=1)
+    mem.update_state("codex", "old_exp", "val-old", ttl_days=1)
+    now = time.time()
+    with mem.write():
+        mem.con.execute("UPDATE agent_state SET expires_at=? WHERE key='recent_exp'",
+                        (now - 1 * 86400,))
+        mem.con.execute("UPDATE agent_state SET expires_at=? WHERE key='old_exp'",
+                        (now - 35 * 86400,))
+    p1 = sc.phase1()
+    keys_left = {r["key"] for r in mem.get_agent_state("codex", include_expired=True)}
+    check("phase1 prunes >30d expired key and keeps 1d expired key (TSK-05)",
+          p1["expired_state_keys_pruned"] == 1
+          and keys_left == {"recent_exp"}, str((p1, keys_left)))
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp_root:
         for i, fn in enumerate([test_phase1, test_phase2_apply,
                                 test_phase2_malformed,
                                 test_merge_double_agreement,
-                                test_carry_over, test_no_runner]):
+                                test_carry_over, test_no_runner,
+                                test_phase2_condense_and_expired_prune]):
             sub = os.path.join(tmp_root, str(i))
             os.makedirs(sub, exist_ok=True)
             fn(sub)

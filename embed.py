@@ -91,10 +91,12 @@ CLI:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import json
 import os
+import socket
 import struct
 import sys
 import time
@@ -112,6 +114,8 @@ FAKE = os.environ.get("VIVAMEM_EMBED_FAKE", "").strip() == "1"
 # test puo' accenderla e spegnerla, e cosi' un processo non eredita mai la
 # decisione di un altro.
 ENCODE_ENV = "VIVAMEM_EMBED_ENCODE"
+SOCKET_ENV = "VIVAMEM_EMBED_SOCKET"
+DEFAULT_SOCKET = str(Path.home() / ".vivamem" / "embed.sock")
 
 # Tabelle. La coppia VECCHIA e' quella del codice v3 ancora in esecuzione nei
 # client vivi: questo modulo la legge solo per descriverla in stats(). La
@@ -145,7 +149,84 @@ _ACTIVATED: str | None = None     # motivo dell'attivazione esplicita in-process
 _STATUS: dict = {"available": None, "reason": "", "errors": 0,
                  "last_error": None, "last_search_failed": False,
                  "last_index_at": None, "last_skip": None}
+_STATUS_KEY: tuple | None = None
+_DAEMON_HEALTH_CACHE: dict[str, tuple[float, bool, dict | str]] = {}
 _LAST_DISTANCES: dict[int, float] = {}
+
+
+# ------------------------------------------------------ shared Rust daemon
+
+def _socket_path() -> str | None:
+    s = os.environ.get(SOCKET_ENV, "").strip()
+    return s or None
+
+
+def _daemon_request(sock_path: str, payload: dict, timeout: float = 15.0) -> dict:
+    raw_req = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        s.connect(sock_path)
+        s.sendall(raw_req)
+        buf = bytearray()
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf.extend(chunk[:nl])
+                break
+            buf.extend(chunk)
+    if not buf:
+        raise RuntimeError("risposta vuota dal daemon vivamem-embed")
+    resp = json.loads(buf.decode("utf-8"))
+    if not resp.get("ok"):
+        raise RuntimeError(resp.get("error", "errore sconosciuto da vivamem-embed"))
+    return resp
+
+
+def _daemon_health(sock_path: str, ttl: float = 30.0) -> tuple[bool, dict | str]:
+    now = time.monotonic()
+    hit = _DAEMON_HEALTH_CACHE.get(sock_path)
+    if hit and (now - hit[0]) < ttl:
+        return hit[1], hit[2]
+    try:
+        if not Path(sock_path).exists():
+            res: tuple[bool, dict | str] = (False, f"socket assente: {sock_path}")
+        else:
+            resp = _daemon_request(sock_path, {"op": "health"}, timeout=2.0)
+            res = (True, resp)
+    except Exception as e:
+        res = (False, f"{type(e).__name__}: {e}")
+    _DAEMON_HEALTH_CACHE[sock_path] = (now, res[0], res[1])
+    return res[0], res[1]
+
+
+def _daemon_encode(sock_path: str, texts: list[str], dim: int = DIM) -> list[tuple[float, ...]]:
+    out: list[tuple[float, ...]] = []
+    if not texts:
+        return out
+    try:
+        for i in range(0, len(texts), 64):
+            batch = texts[i:i + 64]
+            resp = _daemon_request(
+                sock_path,
+                {"op": "encode", "texts": batch, "max_length": 512, "dim": dim},
+                timeout=30.0)
+            raw = base64.b64decode(resp["vectors_b64"])
+            rdim = int(resp.get("dim", dim))
+            need = len(batch) * rdim * 4
+            if len(raw) != need:
+                raise RuntimeError(
+                    f"dimensione payload inattesa: attesi {need}B, ricevuti {len(raw)}B")
+            fmt = f"<{rdim}f"
+            stride = rdim * 4
+            for k in range(len(batch)):
+                out.append(struct.unpack_from(fmt, raw, k * stride))
+        return out
+    except Exception:
+        _DAEMON_HEALTH_CACHE.pop(sock_path, None)
+        raise
 
 
 # --------------------------------------------------------------- installed
@@ -163,21 +244,43 @@ def _installed(name: str) -> bool:
 def status() -> dict:
     """Perche' il ramo semantico e' installato o no. Non solleva mai, non
     importa le dipendenze pesanti, non carica il modello."""
-    if _STATUS["available"] is not None:
+    global _STATUS_KEY
+    sock = _socket_path()
+    key = (bool(FAKE), sock or "")
+    if _STATUS["available"] is not None and _STATUS_KEY == key and sock is None:
         return dict(_STATUS)
     if FAKE:
         _STATUS.update(available=True, reason="fake backend (VIVAMEM_EMBED_FAKE=1)",
-                       model="fake-hash", dim=DIM)
+                       model="fake-hash", dim=DIM, backend="fake")
+        _STATUS_KEY = key
         return dict(_STATUS)
     if not _installed("sqlite_vec"):
-        _STATUS.update(available=False, reason="sqlite-vec assente")
+        _STATUS.update(available=False, reason="sqlite-vec assente", backend="none")
+        _STATUS_KEY = key
+        return dict(_STATUS)
+    if sock:
+        ok, info = _daemon_health(sock)
+        if ok and isinstance(info, dict):
+            _STATUS.update(available=True, reason="ok",
+                           model=info.get("model", MODEL_NAME), dim=DIM,
+                           backend="rust-daemon", socket=sock)
+            _STATUS_KEY = key
+            return dict(_STATUS)
+        _STATUS.update(available=False,
+                       reason=f"daemon vivamem-embed non raggiungibile ({info})",
+                       model=MODEL_NAME, dim=DIM, backend="rust-daemon", socket=sock)
+        _STATUS_KEY = key
         return dict(_STATUS)
     missing = [n for n in ("model2vec", "numpy") if not _installed(n)]
     if missing:
         _STATUS.update(available=False,
-                       reason=f"model2vec/numpy assenti: {', '.join(missing)}")
+                       reason=f"model2vec/numpy assenti: {', '.join(missing)}",
+                       backend="python-model2vec")
+        _STATUS_KEY = key
         return dict(_STATUS)
-    _STATUS.update(available=True, reason="ok", model=MODEL_NAME, dim=DIM)
+    _STATUS.update(available=True, reason="ok", model=MODEL_NAME, dim=DIM,
+                   backend="python-model2vec")
+    _STATUS_KEY = key
     return dict(_STATUS)
 
 
@@ -188,6 +291,11 @@ def model_cache_info() -> dict:
     if FAKE:
         return {"hf_home": None, "model_dir": None, "cached": True,
                 "note": "fake backend"}
+    if sock := _socket_path():
+        ok, info = _daemon_health(sock)
+        return {"hf_home": None, "model_dir": sock, "cached": bool(ok),
+                "backend": "rust-daemon", "socket": sock,
+                "daemon": info if ok else str(info)}
     hf_home = os.environ.get("HF_HOME")
     hub = os.environ.get("HF_HUB_CACHE") or (
         str(Path(hf_home) / "hub") if hf_home
@@ -197,7 +305,11 @@ def model_cache_info() -> dict:
     cached = False
     try:
         cached = snaps.is_dir() and any(
-            any(p.iterdir()) for p in snaps.iterdir() if p.is_dir())
+            (p / "tokenizer.json").is_file()
+            and ((p / "model.safetensors").is_file()
+                 or (p / "pytorch_model.bin").is_file()
+                 or any(p.glob("*.safetensors")))
+            for p in snaps.iterdir() if p.is_dir())
     except Exception:
         cached = False
     return {"hf_home": hf_home, "hub_cache": hub, "model_dir": str(model_dir),
@@ -223,11 +335,16 @@ def deactivate() -> None:
 def encode_allowed() -> tuple[bool, str]:
     """Questo processo puo' caricare il modello e calcolare vettori?
     Default: no. Vale anche col backend finto, cosi' i test esercitano la
-    stessa politica della produzione."""
+    stessa politica della produzione. Un daemon Unix socket condiviso
+    (VIVAMEM_EMBED_SOCKET) non carica il modello nel processo Python."""
     if _ACTIVATED:
         return True, f"attivato in-process: {_ACTIVATED}"
     if os.environ.get(ENCODE_ENV, "").strip() == "1":
         return True, f"{ENCODE_ENV}=1 nell'ambiente di questo processo"
+    if not FAKE and (sock := _socket_path()):
+        if Path(sock).exists():
+            return True, f"daemon condiviso {SOCKET_ENV}={sock}"
+        return False, f"socket daemon assente ({SOCKET_ENV}={sock}; fallback {ENCODE_ENV}=1)"
     return False, (f"encode spento per default in questo processo: "
                    f"{ENCODE_ENV}=1 oppure embed.py --index (RUNBOOK, "
                    f"'Ramo semantico')")
@@ -283,8 +400,11 @@ def encode(texts: list[str]):
         raise RuntimeError(why)
     if FAKE:
         return _fake_vectors([t[:MAX_CHARS] for t in texts])
+    clipped = [t[:MAX_CHARS] for t in texts]
+    if sock := _socket_path():
+        return _daemon_encode(sock, clipped, dim=DIM)
     import numpy as np
-    v = _model().encode([t[:MAX_CHARS] for t in texts])
+    v = _model().encode(clipped)
     v = np.asarray(v, dtype="float32")
     if v.shape[1] > DIM:
         v = v[:, :DIM]
@@ -614,6 +734,7 @@ def stats(mem) -> dict:
     cache = model_cache_info()
     enabled, policy = encode_allowed()
     out = {"available": bool(st["available"]), "reason": st["reason"],
+           "encode_backend": st.get("backend", "fake" if FAKE else "python-model2vec"),
            "model": st.get("model", MODEL_NAME), "dim": DIM,
            "model_cached": cache["cached"], "hf_home": cache.get("hf_home"),
            "encode_enabled": enabled, "encode_policy": policy,
@@ -681,6 +802,7 @@ def readiness(mem=None) -> dict:
     enabled, policy = encode_allowed()
     out = {"installed": bool(st["available"]),
            "deps_installed": bool(st["available"]), "deps_reason": st["reason"],
+           "encode_backend": st.get("backend", "fake" if FAKE else "python-model2vec"),
            "model": st.get("model", MODEL_NAME), "model_cached": cache["cached"],
            "model_dir": cache.get("model_dir"), "hf_home": cache.get("hf_home"),
            "offline_mode": os.environ.get("HF_HUB_OFFLINE") == "1",
@@ -721,6 +843,10 @@ def readiness(mem=None) -> dict:
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if (not FAKE and not _socket_path()
+            and not os.environ.get(ENCODE_ENV, "").strip()
+            and Path(DEFAULT_SOCKET).exists()):
+        os.environ[SOCKET_ENV] = DEFAULT_SOCKET
     from core import VivaMem
     m = VivaMem()
     if "--status" in sys.argv:

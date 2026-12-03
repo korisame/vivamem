@@ -224,6 +224,40 @@ def test_scoping(tmp):
     check("other agent's lesson out", "non deve apparire" not in ctx.stable)
 
 
+def test_dynamic_task_lessons(tmp):
+    print("\n[7b] Dynamic task lessons (s4c): domain lessons on demand, pure & volatile")
+    mem, comp = fresh(tmp)
+    seed(mem)
+    for i in range(60):
+        lid = mem.add_lesson(f"Regola generica archivio numero {i}", scope="global")
+        with mem.write():
+            mem.con.execute("UPDATE lessons SET shown_count=5 WHERE id=?", (lid,))
+    dom_id = mem.add_lesson(
+        "Controllare i sensori movimento bagno prima di modificare automazione luci.",
+        scope="domotica",
+    )
+    other_id = mem.add_lesson(
+        "Regola privata codex su sensori movimento bagno.",
+        scope="codex",
+    )
+    ctx0 = comp.compile("claude-code", task="Riepilogo biglietti viaggio",
+                        query="gadget model-A cliente")
+    check("unrelated task hides invisible domain lesson",
+          "sensori movimento" not in ctx0.stable and "sensori movimento" not in ctx0.volatile)
+    ctx1 = comp.compile("claude-code", task="Aggiornare automazione luci bagno",
+                        query="sensori movimento domotica")
+    check("s4c surfaces domain lesson in volatile",
+          "sensori movimento" in ctx1.volatile and "s4c task lessons" in ctx1.volatile,
+          ctx1.volatile[:400])
+    check("s4c does NOT mutate stable or stable_hash",
+          "sensori movimento" not in ctx1.stable and ctx1.stable_hash == ctx0.stable_hash)
+    check("other agent lesson excluded in s4c",
+          f"[L{other_id}|" not in ctx1.volatile)
+    shown = mem.con.execute(
+        "SELECT shown_count FROM lessons WHERE id=?", (dom_id,)).fetchone()[0]
+    check("s4c lookup is read-only (shown_count=0)", shown == 0, str(shown))
+
+
 def measure(tmp):
     print("\n[8] MEASURE")
     mem, comp = fresh(tmp)
@@ -262,7 +296,8 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp_root:
         for i, fn in enumerate([test_determinism, test_purity, test_budget,
                                 test_cache_stability, test_overflow_redistribution,
-                                test_concurrency, test_scoping, measure]):
+                                test_concurrency, test_scoping,
+                                test_dynamic_task_lessons, measure]):
             sub = os.path.join(tmp_root, str(i))
             os.makedirs(sub, exist_ok=True)
             fn(sub)

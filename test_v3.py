@@ -620,6 +620,338 @@ def test_perf_regressions(tmp):
         hlib.LOG = old_log
 
 
+def test_asgi_complete_response(tmp):
+    print("[20] LocalBearerAuth completes incomplete streaming ASGI responses:")
+    import asyncio
+    from local_http_service import LocalBearerAuth
+
+    def _chk(cond, msg):
+        global PASS, FAIL
+        if cond:
+            PASS += 1
+        else:
+            FAIL += 1
+            print(f"  FAIL  {msg}")
+
+    tok = "t" * 32
+    scope = {"type": "http", "method": "GET", "path": "/mcp",
+             "headers": [(b"authorization", ("Bearer " + tok).encode("ascii"))]}
+
+    async def noop_receive():
+        return {"type": "http.disconnect"}
+
+    def _recorder():
+        msgs = []
+
+        async def _send(msg):
+            msgs.append(msg)
+
+        return msgs, _send
+
+    async def incomplete_stream_app(sc, rec, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: ping\n\n", "more_body": True})
+
+    sent_inc, send_inc = _recorder()
+    auth_inc = LocalBearerAuth(incomplete_stream_app, tok)
+    asyncio.run(auth_inc(scope, noop_receive, send_inc))
+    _chk(len(sent_inc) == 3
+         and sent_inc[-1] == {"type": "http.response.body", "body": b"", "more_body": False},
+         f"terminating more_body=False appended on incomplete stream (got {sent_inc})")
+
+    async def complete_app(sc, rec, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    sent_ok, send_ok = _recorder()
+    auth_ok = LocalBearerAuth(complete_app, tok)
+    asyncio.run(auth_ok(scope, noop_receive, send_ok))
+    _chk(len(sent_ok) == 2,
+         f"no duplicate final body frame on normal response (got {len(sent_ok)})")
+
+    bad_scope = {"type": "http", "method": "GET", "path": "/mcp", "headers": []}
+    sent_bad, send_bad = _recorder()
+    asyncio.run(auth_ok(bad_scope, noop_receive, send_bad))
+    _chk(sent_bad and sent_bad[0].get("status") == 401,
+         f"unauthenticated request rejected with 401 (got {sent_bad})")
+
+
+def test_embed_rust_socket(tmp):
+    print("\n[21] Pillar 1: shared Unix-socket embed daemon (GATE 2 safe, zero model2vec in Python)")
+    import base64
+    import hashlib
+    import json
+    import re as _re
+    import socket
+    import struct
+    import subprocess
+    import threading
+    import embed as _embed
+
+    sock_path = os.path.join(tmp, "embed.sock")
+    dim = _embed.DIM
+    stop_ev = threading.Event()
+    reqs = []
+
+    def _hash_vec(text: str) -> bytes:
+        v = [0.0] * dim
+        for tok in _re.findall(r"\w+", (text or "").lower()):
+            h = hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest()
+            v[int.from_bytes(h[:4], "little") % dim] += 1.0 if h[4] % 2 == 0 else -1.0
+        n = sum(x * x for x in v) ** 0.5 or 1.0
+        v = [x / n for x in v]
+        return struct.pack(f"<{dim}f", *v)
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(8)
+    srv.settimeout(0.2)
+
+    def _serve():
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    c = conn.recv(65536)
+                    if not c:
+                        break
+                    buf += c
+                if not buf:
+                    continue
+                req = json.loads(buf.decode("utf-8").strip())
+                reqs.append(req.get("op"))
+                if req.get("op") == "health":
+                    resp = {"ok": True, "model": _embed.MODEL_NAME, "dim": dim, "quant": "i8", "pid": 1234}
+                elif req.get("op") == "encode":
+                    raw = b"".join(_hash_vec(t) for t in req.get("texts", []))
+                    resp = {"ok": True, "dim": dim, "n": len(req.get("texts", [])),
+                            "vectors_b64": base64.b64encode(raw).decode("ascii")}
+                else:
+                    resp = {"ok": False, "error": "unknown op"}
+                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+
+    th = threading.Thread(target=_serve, daemon=True)
+    th.start()
+    try:
+        root = Path(__file__).resolve().parent
+        venv = root / ".venv" / "bin" / "python"
+        py = str(venv) if venv.exists() else sys.executable
+        snippet = """
+import json, os, sys
+sys.path.insert(0, ".")
+import embed
+from core import VivaMem
+
+db = os.environ["TEST_DB"]
+st = os.environ["TEST_ST"]
+sock = os.environ["TEST_SOCK"]
+os.environ.pop("VIVAMEM_EMBED_SOCKET", None)
+off_ok, _ = embed.encode_allowed()
+
+os.environ["VIVAMEM_EMBED_SOCKET"] = sock
+m = VivaMem(db, st)
+e1 = m.remember("router gateway configuration port forwarding", agent="claude-code", kind="decision")
+m.remember("unrelated bakery recipe croissant butter", agent="claude-code", kind="note")
+st_info = embed.status()
+idx_rep = embed.index_missing(m)
+res = m.recall("router gateway port", k=3, log=True, caller="t", with_context=False)
+br = json.loads(m.con.execute("SELECT branches FROM recall_log ORDER BY id DESC LIMIT 1").fetchone()[0])
+rd = embed.readiness(m)
+print(json.dumps({
+    "off_ok": off_ok,
+    "backend": st_info.get("backend"),
+    "indexed": idx_rep.get("indexed_episodes"),
+    "sem_hits": br.get("semantic", 0),
+    "top_id": res[0].id if res else None,
+    "e1": e1,
+    "ready": rd.get("ready"),
+    "active": rd.get("active"),
+    "model_loaded": embed.model_loaded(),
+    "m2v_imported": "model2vec" in sys.modules,
+}))
+m.close()
+"""
+        env = {**os.environ, "TEST_DB": os.path.join(tmp, "sock.db"),
+               "TEST_ST": os.path.join(tmp, "sock.md"), "TEST_SOCK": sock_path}
+        env.pop("VIVAMEM_EMBED_FAKE", None)
+        env.pop("VIVAMEM_EMBED_ENCODE", None)
+        r = subprocess.run([py, "-c", snippet], env=env, capture_output=True, text=True, timeout=60, cwd=str(root))
+        d = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+        check("GATE 2 off by default, daemon socket enables semantic branch without model2vec in Python",
+              r.returncode == 0 and d.get("off_ok") is False and d.get("backend") == "rust-daemon"
+              and d.get("indexed") == 2 and d.get("sem_hits", 0) >= 1 and d.get("top_id") == d.get("e1")
+              and d.get("ready") is True and d.get("active") is True
+              and d.get("model_loaded") is False and d.get("m2v_imported") is False,
+              f"rc={r.returncode} d={d} err={r.stderr[-300:]}")
+        check("mock daemon handled health + encode", "health" in reqs and "encode" in reqs, str(reqs))
+    finally:
+        stop_ev.set()
+        try:
+            srv.close()
+        except Exception:
+            pass
+
+    # Verify graceful fallback when daemon socket disappears
+    prev_sock = os.environ.get("VIVAMEM_EMBED_SOCKET")
+    prev_enc = os.environ.get("VIVAMEM_EMBED_ENCODE")
+    try:
+        os.environ["VIVAMEM_EMBED_SOCKET"] = os.path.join(tmp, "dead.sock")
+        os.environ.pop("VIVAMEM_EMBED_ENCODE", None)
+        _embed._DAEMON_HEALTH_CACHE.clear()
+        m2 = fresh(os.path.join(tmp, "fb"))
+        m2.remember("router gateway configuration", agent="claude-code", kind="decision")
+        check("missing socket does not crash recall", len(m2.recall("router gateway", log=False)) >= 1)
+        m2.close()
+    finally:
+        if prev_sock is None:
+            os.environ.pop("VIVAMEM_EMBED_SOCKET", None)
+        else:
+            os.environ["VIVAMEM_EMBED_SOCKET"] = prev_sock
+        if prev_enc is None:
+            os.environ.pop("VIVAMEM_EMBED_ENCODE", None)
+        else:
+            os.environ["VIVAMEM_EMBED_ENCODE"] = prev_enc
+        _embed._DAEMON_HEALTH_CACHE.clear()
+
+
+def test_lessons_fts_recall(tmp):
+    print("\n[22] Pillar 2: lessons_fts migration, recall_lessons scoping & memory_recall relevant_lessons")
+    import json
+    import subprocess
+
+    m = fresh(tmp)
+    n_fts = m.con.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0]
+    check("lessons_fts created cleanly by migration 008", n_fts == 0)
+    l_dom = m.add_lesson("Usare valuta EUR e prodotto non tassabile per link checkout export",
+                         agent="claude-code", scope="shopify-export")
+    l_codex = m.add_lesson("Regola privata codex checkout export non condivisa",
+                           agent="codex", scope="codex")
+    l_cand = m.add_lesson("Lezione candidata checkout export non promossa",
+                          agent="sleep-cycle", scope="global", candidate=True)
+    m.add_lesson("Controllare pressione pneumatici rimorchio barca prima del viaggio",
+                 agent="claude-code", scope="global")
+
+    got_cc = m.recall_lessons("checkout export valuta EUR", agent="claude-code", limit=3)
+    got_ids = [x["id"] for x in got_cc]
+    check("domain lesson surfaced by recall_lessons, codex/candidate excluded",
+          l_dom in got_ids and l_codex not in got_ids and l_cand not in got_ids,
+          str(got_ids))
+    got_cx = [x["id"] for x in m.recall_lessons("checkout export", agent="codex", limit=5)]
+    check("codex can see its own scoped lesson", l_codex in got_cx, str(got_cx))
+    check("unrelated query returns no spurious lessons",
+          m.recall_lessons("bigliettoni viaggio Giappone Osaka dicembre", agent="claude-code") == [])
+
+    # Trigger update check
+    with m.write():
+        m.con.execute("UPDATE lessons SET lesson=? WHERE id=?",
+                      ("Nuova regola spedizioni DHL assicurata", l_dom))
+    got_upd = [x["id"] for x in m.recall_lessons("spedizioni DHL assicurata", agent="claude-code")]
+    check("UPDATE trigger synced lessons_fts", l_dom in got_upd, str(got_upd))
+    m.close()
+
+    # Subprocess check of server.memory_recall additive field
+    root = Path(__file__).resolve().parent
+    venv = root / ".venv" / "bin" / "python"
+    py = str(venv) if venv.exists() else sys.executable
+    snippet = """
+import json, server
+server.mem.remember("Configurato link checkout export multivaluta senza tasse", agent="claude-code", kind="decision")
+server.mem.add_lesson("Verificare sempre tassazione export prima di emettere link checkout", agent="claude-code", scope="storefront-export")
+r1 = json.loads(server.memory_recall("link checkout export", k=3, agent="", kind="", since_days=0, tier="curated", snippet_chars=300, session_id="", order="rank", mode="full", context_any_kind=False))
+r2 = json.loads(server.memory_recall("ricetta torta mele forno", k=3, agent="", kind="", since_days=0, tier="curated", snippet_chars=300, session_id="", order="rank", mode="full", context_any_kind=False))
+print(json.dumps({"r1_lessons": r1.get("relevant_lessons", []), "r2_has_lessons": "relevant_lessons" in r2}))
+"""
+    env = {**os.environ, "VIVAMEM_DB": os.path.join(tmp, "srv_les.db"),
+           "VIVAMEM_STATE": os.path.join(tmp, "srv_les.md"),
+           "VIVAMEM_NAMESPACE": "claude-code"}
+    r = subprocess.run([py, "-c", snippet], env=env, capture_output=True, text=True, timeout=60, cwd=str(root))
+    d = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+    check("server.memory_recall includes relevant_lessons only when relevant",
+          r.returncode == 0 and len(d.get("r1_lessons", [])) == 1 and d.get("r2_has_lessons") is False,
+          f"rc={r.returncode} d={d} err={r.stderr[-300:]}")
+
+
+def test_bulk_archive_separation(tmp):
+    print("\n[23] Pillar 3: archive_bulk splits old bulk rows into companion DB safely")
+    from unittest.mock import patch
+    m = fresh(tmp)
+    now = time.time()
+    cur_id = m.remember("Decisione curata permanente infrastruttura rete",
+                        agent="claude-code", kind="decision", importance=0.9)
+    old_ids = []
+    with patch("time.time", return_value=now - 15 * 86400):
+        for i in range(6):
+            eid = m.remember_ex(
+                f"[session-dump] Vecchio chunk log alpha-{i} configurazione tunnel " + ("x" * 6000),
+                agent="claude-code", kind="event", tags=["session-dump"],
+                importance=0.1, tier="bulk", session_id="sess-old-1",
+                source_kind=("file" if i == 0 else "transcript"),
+            )["episode_id"]
+            old_ids.append(eid)
+        rep_id = m.remember(
+            "[sleep-report] ultimi contatori",
+            agent="sleep-cycle", kind="event", tags=["sleep-report"],
+            importance=0.3, tier="bulk",
+        )
+    recent_id = m.remember_ex(
+        "[session-dump] Recente chunk log beta config tunnel",
+        agent="claude-code", kind="event", tags=["session-dump"],
+        importance=0.1, tier="bulk", session_id="sess-new-1", source_kind="transcript"
+    )["episode_id"]
+    # Referenza attiva su uno dei vecchi bulk: deve restare nel DB caldo!
+    fr = m.assert_fact("TunnelNode", "STATO", "attivo", agent="claude-code",
+                       source_episode_id=old_ids[0], source_kind="file")
+    check("fixture fact created cleanly", fr.get("status") == "created", str(fr))
+
+    rep = m.archive_bulk(older_than_days=7.0, vacuum=True)
+    check("archive_bulk moves unreferenced old bulk rows only",
+          rep["archived"] == 5 and rep["skipped_referenced"] >= 2
+          and Path(m.bulk_db_path).exists()
+          and rep["hot_size_kb_after"] < rep["hot_size_kb_before"],
+          str(rep))
+    check("unlock_delete restored to 0",
+          (m.con.execute("SELECT value FROM meta WHERE key='unlock_delete'").fetchone() or ["0"])[0] == "0")
+    check("curated, recent bulk, referenced old bulk, and sleep-report stay in hot DB",
+          m.con.execute("SELECT COUNT(*) FROM episodes WHERE id=?", (cur_id,)).fetchone()[0] == 1
+          and m.con.execute("SELECT COUNT(*) FROM episodes WHERE id=?", (recent_id,)).fetchone()[0] == 1
+          and m.con.execute("SELECT COUNT(*) FROM episodes WHERE id=?", (old_ids[0],)).fetchone()[0] == 1
+          and m.con.execute("SELECT COUNT(*) FROM episodes WHERE id=?", (rep_id,)).fetchone()[0] == 1)
+    check("archived row removed from hot episodes + episodes_bulk_fts",
+          m.con.execute("SELECT COUNT(*) FROM episodes WHERE id=?", (old_ids[1],)).fetchone()[0] == 0
+          and m.con.execute("SELECT COUNT(*) FROM episodes_bulk_fts WHERE rowid=?", (old_ids[1],)).fetchone()[0] == 0)
+    arch_ep = m.get_episode(old_ids[1])
+    check("get_episode finds archived bulk episode transparently",
+          arch_ep is not None and "alpha-1" in arch_ep["content"])
+    tl = m.episode_timeline(old_ids[1], before=1, after=1)
+    check("episode_timeline traverses across hot + bulk_archive",
+          tl["anchor"]["id"] == old_ids[1] and (len(tl["before"]) + len(tl["after"])) >= 1,
+          str(tl))
+    res_bulk = m.recall("configurazione tunnel alpha", k=10, tier="bulk",
+                        with_context=False, log=False)
+    hit_ids = {r.id for r in res_bulk}
+    check("recall(tier='bulk') searches both hot and archived chunks",
+          old_ids[1] in hit_ids and old_ids[0] in hit_ids, str(hit_ids))
+    res_sess = m.recall("tunnel", k=10, tier="bulk", session_id="sess-old-1",
+                        with_context=False, log=False)
+    check("session_id filter works across bulk_archive",
+          old_ids[2] in {r.id for r in res_sess})
+    st = m.stats()
+    check("stats aggregates hot + archived bulk counts",
+          st["episodes_bulk_archived"] == 5 and st["episodes_bulk"] >= 7, str(st))
+    next_id = m.remember("Nuovo episodio dopo archival", agent="claude-code", kind="note")
+    check("new episode ID strictly greater than max archived ID", next_id > max(old_ids))
+    ic_hot = m.con.execute("PRAGMA integrity_check").fetchone()[0]
+    ic_arch = m._bulk_con().execute("PRAGMA integrity_check").fetchone()[0]
+    check("both hot and archive DBs pass integrity_check", ic_hot == "ok" and ic_arch == "ok")
+    m.close()
+
+
 def main():
     tests = [test_tiering, test_append_only, test_write_gate, test_retroactive,
              test_retract, test_entity_safety, test_merge_reversible,
@@ -627,7 +959,9 @@ def main():
              test_redaction_and_ttl, test_aspect, test_health,
              test_lessons_shown_from_state, test_edges_recall_count,
              test_health_median_age, test_thread_concurrency,
-             test_server_atomicity_and_caller, test_perf_regressions]
+             test_server_atomicity_and_caller, test_perf_regressions,
+             test_asgi_complete_response, test_embed_rust_socket,
+             test_lessons_fts_recall, test_bulk_archive_separation]
     for fn in tests:
         with tempfile.TemporaryDirectory() as tmp:
             try:

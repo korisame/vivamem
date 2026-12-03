@@ -66,7 +66,7 @@ SLEEP_AGENT = "sleep-cycle"
 
 # SLP-13: la versione del prompt entra nella chiave del lotto, cosi' un cambio
 # di prompt non collide mai con un job vecchio.
-PROMPT_VERSION = "2026-09-06.1"
+PROMPT_VERSION = "2026-12-03.1"
 MAX_ATTEMPTS = 3          # SLP-06: al terzo fallimento l'episodio va in quarantena
 STALE_CLAIM_S = 2 * 3600  # un claim piu' vecchio di 2 ore si considera morto
 RAW_RESPONSE_CAP = 64_000
@@ -93,8 +93,8 @@ Rules:
 - "relation" MUST be one of the ALLOWED SLOTS listed below. Do not invent new
   relation names: a relation outside the list cannot supersede a previous value
   and the fact becomes dead weight.
-- "value" MUST be at most 160 characters and hold ONE atomic datum. Put the
-  long explanation in the episode, not here.
+- "value" MUST be concise (target <= 120 characters, hard limit 160 characters) and
+  hold ONE atomic datum. Put the long explanation in the episode, not here.
 - source_episode_id MUST be the id of the episode the fact or lesson comes
   from, for edges AND for lessons. A lesson without it is discarded.
 - Lessons are reusable heuristics ("when X happens, do Y"), not facts.
@@ -122,6 +122,22 @@ _ELIGIBLE_FROM = ("FROM episodes ep LEFT JOIN episode_consolidation c "
                   "AND ep.kind IN ('decision','result','error','note')")
 
 
+def _condense_extracted_value(val: str, limit: int = 160,
+                              soft_cap: int = 320) -> str:
+    """Trim mildly verbose LLM-extracted values at clean clause/word boundaries
+    up to soft_cap; leave >soft_cap blobs intact so graph gate rejects them."""
+    if len(val) <= limit or len(val) > soft_cap:
+        return val
+    budget = max(4, limit - 3)
+    head = val[:budget]
+    floor = int(limit * 0.65)
+    for sep in ("; ", ". ", ", ", " "):
+        idx = head.rfind(sep)
+        if idx >= floor:
+            return head[:idx].rstrip(" ,;.") + "..."
+    return head.rstrip() + "..."
+
+
 def batch_key(ids: list[int], prompt_version: str = PROMPT_VERSION) -> str:
     return hashlib.sha256(
         (prompt_version + "|" + ",".join(str(i) for i in sorted(ids)))
@@ -139,6 +155,7 @@ class SleepCycle:
         possa fallire in silenzio. E' la parte che deve girare SEMPRE."""
         m = self.mem
         rep = m.consolidate()
+        pruned_expired = m.prune_expired_state(grace_days=30.0)
         agents = [r["agent"] for r in m.con.execute(
             "SELECT DISTINCT agent FROM agent_state ORDER BY agent")]
         for a in agents:
@@ -169,6 +186,7 @@ class SleepCycle:
                      "WHERE updated_at < ? ORDER BY agent, key",
                      (now - 14 * 86400,))]
         rep.update({"agent_states_regenerated": agents,
+                    "expired_state_keys_pruned": pruned_expired,
                     "stale_state_keys": stale,
                     "embeddings": emb,
                     "health": health})
@@ -430,13 +448,16 @@ class SleepCycle:
                             f"questo lotto")
                         continue
                 conf = min(CONFIDENCE_CAP, float(e.get("confidence", 0.5)))
+                raw_val = (str(e["value"]).strip()
+                           if e.get("value") is not None else None)
+                val = (_condense_extracted_value(raw_val)
+                       if raw_val is not None else None)
                 # TRU-05: provenance 'extracted'; la fiducia la decide l'episodio
                 r = g.assert_edge(
                     source=src, relation=rel,
                     target=(str(e["target"]).strip()
                             if e.get("target") else None),
-                    value=(str(e["value"]).strip()
-                           if e.get("value") is not None else None),
+                    value=val,
                     confidence=conf, agent=SLEEP_AGENT, source_episode_id=int(sid),
                     provenance_kind="extracted")
                 status = r.get("status", "")
@@ -675,6 +696,18 @@ if __name__ == "__main__":
         out = sc.requeue_legacy(before)
     elif "--requeue-before" in sys.argv:
         out = sc.requeue_legacy(int(sys.argv[sys.argv.index("--requeue-before") + 1]))
+    elif "--prune-expired-state" in sys.argv:
+        idx = sys.argv.index("--prune-expired-state")
+        days = (float(sys.argv[idx + 1])
+                if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
+                else 30.0)
+        out = {"pruned": sc.mem.prune_expired_state(grace_days=days)}
+    elif "--archive-bulk" in sys.argv:
+        idx = sys.argv.index("--archive-bulk")
+        days = (float(sys.argv[idx + 1])
+                if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
+                else 7.0)
+        out = sc.mem.archive_bulk(older_than_days=days, vacuum=True)
     else:  # --nightly
         out = sc.run_nightly()
     print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
