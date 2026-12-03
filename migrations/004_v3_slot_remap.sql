@@ -1,0 +1,11 @@
+-- VivaMem 3.0 - migrazione 004: rimappatura degli slot col risolutore migliorato
+--
+-- La 003 usava la sola similarita' sull'intera stringa e mappava 26 relazioni
+-- su 382: 'STATO_HOME_ASSISTANT' contro 'STATE' dava 0.30 e finiva in coda.
+-- Il risolutore v3 lavora per token e per stem ('BATCH_DOWNLOAD_STATUS' ->
+-- status -> STATE, 'PRICED_AT' -> pric -> PRICE), quindi la copertura sale
+-- di molto. Nessun edge viene chiuso: si scrive solo la colonna slot, e i
+-- conflitti che ne emergono restano visibili in memory_health.
+--
+-- Tutto il lavoro sta nel backfill Python: qui non serve DDL.
+SELECT 1;

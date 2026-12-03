@@ -1,13 +1,20 @@
 """
-vivamem_mcp - MCP server per la memoria condivisa VivaMem.
+vivamem_mcp - server MCP della memoria condivisa VivaMem 3.
 
 Avvio:
-  python server.py                    # stdio (Claude Desktop, MCP clients)
-  python server.py --http --port 8765 # streamable HTTP (n8n, agenti remoti)
+  python server.py                    # stdio (Claude Code, Codex, Cowork)
+  python server.py --http --port 8765 # HTTP, SOLO su 127.0.0.1
 
 Env:
-  VIVAMEM_DB    percorso del database (default ~/.vivamem/memory.db)
-  VIVAMEM_STATE percorso di STATE.md  (default ~/.vivamem/STATE.md)
+  VIVAMEM_DB        percorso del database (default ~/.vivamem/memory.db)
+  VIVAMEM_STATE     percorso di STATE.md  (default ~/.vivamem/STATE.md)
+  VIVAMEM_NAMESPACE nome dell'agente consumatore (obbligatorio in scrittura)
+
+Nota sulle annotazioni: in v2 due tool mentivano al modello. memory_recall era
+readOnlyHint=True e scriveva access_count a ogni chiamata; memory_get_state era
+readOnlyHint=True, riscriveva un file su disco e dichiarava "~1-2 KB" mentre ne
+produceva 8,7. Un'annotazione falsa e' peggio di un'annotazione assente, perche'
+il modello dimensiona costo e sicurezza della chiamata su di essa.
 """
 
 from __future__ import annotations
@@ -26,265 +33,717 @@ mcp = FastMCP("vivamem_mcp")
 mem = VivaMem()
 compiler = ContextCompiler(mem)
 
-# D16: per-consumer namespace. Set VIVAMEM_NAMESPACE (e.g. 'sales',
-# 'travel', 'codex') in the MCP server config of each consumer: empty
-# `agent` params default to it. Entities/edges stay SHARED (one world model).
 NAMESPACE = os.environ.get("VIVAMEM_NAMESPACE", "").strip()
+# Agenti noti: una scrittura da un consumatore non configurato finiva sotto
+# 'unknown' e poteva rigenerare lo STATE globale. PKG-07 (frame A9): un nome
+# sconosciuto in scrittura produce un `warning` nella risposta e un contatore
+# in memory_health(); con VIVAMEM_STRICT_AGENTS=1 viene rifiutato. Le etichette
+# restano ATTRIBUZIONE, non controllo di accesso (C11).
+KNOWN_AGENTS = {"claude-code", "codex", "hermes", "openclaw", "cowork",
+                "n8n", "sleep-cycle", "antigravity"}
+STRICT_AGENTS = os.environ.get("VIVAMEM_STRICT_AGENTS", "").strip() == "1"
 
 
-def _agent(a: str) -> str:
-    return a.strip() or NAMESPACE or "unknown"
+def _agent(a: str, write: bool = False) -> str:
+    name = a.strip() or NAMESPACE
+    if not name:
+        if write:
+            raise ValueError(
+                "agente non identificato: passa 'agent' oppure configura "
+                "VIVAMEM_NAMESPACE nel server MCP di questo consumatore. In "
+                "un archivio condiviso da cinque agenti, una scrittura senza "
+                "attribuzione non e' recuperabile.")
+        return "unknown"
+    if write and name not in KNOWN_AGENTS:
+        if STRICT_AGENTS:
+            raise ValueError(
+                f"agente '{name}' non in KNOWN_AGENTS e VIVAMEM_STRICT_AGENTS=1: "
+                f"scrittura rifiutata. Agenti noti: {sorted(KNOWN_AGENTS)}")
+        try:
+            with mem.write():
+                mem.con.execute(
+                    "INSERT INTO meta (key, value) VALUES ('writes_unknown_agent', '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)")
+        except Exception:
+            pass
+    return name
+
+
+def _warn_unknown(payload, agent_name: str):
+    """Appende `warning` alle risposte di scrittura con agente sconosciuto."""
+    if isinstance(payload, dict) and agent_name and agent_name not in KNOWN_AGENTS:
+        payload = dict(payload)
+        payload["warning"] = (payload.get("warning", "") + " " if payload.get("warning")
+                              else "") + f"agent '{agent_name}' not in KNOWN_AGENTS"
+    return payload
 
 
 def _j(x) -> str:
     return json.dumps(x, ensure_ascii=False, indent=1, default=str)
 
 
-@mcp.tool(annotations={"title": "Salva episodio", "readOnlyHint": False,
-                       "destructiveHint": False, "idempotentHint": False})
-def memory_remember(
-    content: str = Field(..., description="Testo raw da archiviare (messaggio, evento, decisione). Non riassumere: l'archivio e' lossless."),
-    agent: str = Field("", description="Nome agente scrivente, es. 'agent-a', 'worker', 'n8n' (vuoto = namespace del server)"),
-    kind: str = Field("note", description="note|message|event|decision|error|result"),
-    tags: str = Field("", description="Tag separati da virgola, es. 'sales,product-42'"),
-    importance: float = Field(0.5, description="0..1; usa >=0.8 per decisioni e accordi", ge=0, le=1),
-) -> str:
-    """Archivia un episodio nell'archivio permanente (append-only, mai compattato).
-    Restituisce l'id, citabile come provenance nei fatti."""
-    eid = mem.remember(content, agent=_agent(agent), kind=kind,
-                       tags=[t.strip() for t in tags.split(",") if t.strip()],
-                       importance=importance)
-    return _j({"episode_id": eid})
+def _iso_ts(s: str, field_name: str):
+    """'YYYY-MM-DD' -> fine di quel giorno in secondi epoch locali, o errore."""
+    import time as _t
+    try:
+        return _t.mktime(_t.strptime(s.strip(), "%Y-%m-%d")) + 86399
+    except ValueError:
+        raise ValueError(f"{field_name} deve essere una data ISO 'YYYY-MM-DD', "
+                         f"es. '2026-07-15'")
 
 
-# D19: tag di episodi "bulk" (dump lossless, checkpoint raw) esclusi dal
-# recall di default: sono la rete di sicurezza, non contesto da rileggere.
-BULK_TAGS = ["raw", "session-dump", "auto-checkpoint"]
-SNIPPET_CHARS = 700          # ~200 token a risultato
-EPISODE_MAX_CHARS = 8000     # ~2.3k token a pagina
+def _err(e: Exception) -> str:
+    return _j({"error": f"{type(e).__name__}: {e}"})
+
+
+SNIPPET_CHARS = 700
+EPISODE_MAX_CHARS = 8000
+GREP_MAX_BLOCKS = 20
 
 
 def _snippet(content: str, limit: int) -> dict:
-    """Tronca il contenuto e annota come recuperare il resto."""
     if limit <= 0 or len(content) <= limit:
         return {"content": content}
-    return {"content": content[:limit],
-            "truncated": True, "full_chars": len(content)}
+    return {"content": content[:limit], "truncated": True,
+            "full_chars": len(content)}
 
 
-@mcp.tool(annotations={"title": "Ricerca memoria", "readOnlyHint": True})
-def memory_recall(
-    query: str = Field(..., description="Parole chiave da cercare (BM25 full-text)"),
-    k: int = Field(5, description="Numero risultati", ge=1, le=25),
-    agent: str = Field("", description="Filtra per agente (vuoto = tutti)"),
-    kind: str = Field("", description="Filtra per tipo (vuoto = tutti)"),
-    since_days: float = Field(0, description="Solo episodi degli ultimi N giorni (0 = tutti)"),
-    only_namespace: bool = Field(False, description="True = limita al namespace di questo server (default: memoria condivisa tra tutti gli agenti)"),
-    include_raw: bool = Field(False, description="True = includi anche i dump bulk (tag raw/session-dump/auto-checkpoint), di default esclusi"),
-    snippet_chars: int = Field(SNIPPET_CHARS, description=f"Taglio per risultato in caratteri (0 = contenuto intero). Default {SNIPPET_CHARS}: il dettaglio si recupera con memory_get_episode", ge=0, le=20000),
+# ------------------------------------------------------------------ scrittura
+
+@mcp.tool(annotations={"title": "Salva episodio", "readOnlyHint": False,
+                       "destructiveHint": False, "idempotentHint": False})
+def memory_remember(
+    content: str = Field(..., description="Testo raw da archiviare (non riassumere; oltre 20k chars usa overflow)"),
+    agent: str = Field("", description="Agente scrivente (vuoto = namespace)"),
+    kind: str = Field("note", description="note|message|event|decision|error|result"),
+    tags: str = Field("", description="Tag CSV, es. 'acme,storefront'"),
+    importance: float = Field(0.5, description="0..1 (>=0.8 decisioni/accordi)", ge=0, le=1),
+    source_kind: str = Field("chat", description="chat|user (t0) | file|command|repo (t1) | web|email|dm|pdf|transcript (t2: richiede verify); altro->unknown"),
+    session_id: str = Field("", description="Id sessione per recupero contiguo"),
+    overflow: str = Field("split", description="Oltre 20k chars: split|truncate|reject"),
 ) -> str:
-    """Recupera gli episodi raw piu' rilevanti. Ranking: pertinenza testuale +
-    recenza + importanza + frequenza d'uso. Ogni recall rafforza la memoria
-    (segnale usato dalla consolidazione). I risultati sono SNIPPET sotto budget:
-    per il testo integrale usa memory_get_episode(id)."""
-    res = mem.recall(query, k=k,
-                     agent=(agent or (NAMESPACE if only_namespace else None)) or None,
-                     kind=kind or None, since_days=since_days or None,
-                     exclude_tags=None if include_raw else BULK_TAGS)
+    """Archivia un episodio append-only (con redazione segreti best-effort).
+    Ritorna episode_id, episode_ids (se split), truncated, redactions."""
+    try:
+        a = _agent(agent, write=True)
+        out = mem.remember_ex(content, agent=a, kind=kind,
+                              tags=[t.strip() for t in tags.split(",") if t.strip()],
+                              importance=importance, source_kind=source_kind,
+                              session_id=session_id or None,
+                              overflow=overflow or "split")
+        return _j(_warn_unknown(out, a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Correggi episodio", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_correct_episode(
+    episode_id: int = Field(..., description="Id episodio da correggere"),
+    correction: str = Field(..., description="Errore rilevato e valore corretto"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Appende un episodio di correzione collegato all'originale (archivio append-only)."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.correct_episode(episode_id, correction,
+                                                    agent=a), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Verifica episodio esterno", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_verify_episode(
+    episode_id: int = Field(..., description="Id episodio esterno (trust 2) controllato"),
+    note: str = Field(..., description="Esito e metodo di verifica (obbligatoria)"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Promuove un episodio esterno da trust 2 a trust 1 (max conf 0.7),
+    abilitando l'estrazione di fatti/lezioni e registrando decision + verifica."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.verify_episode(episode_id, note, a), a))
+    except Exception as e:
+        return _err(e)
+
+
+# ------------------------------------------------------------------ lettura
+
+@mcp.tool(annotations={"title": "Ricerca memoria", "readOnlyHint": False,
+                       "destructiveHint": False, "idempotentHint": True})
+def memory_recall(
+    query: str = Field(..., description="Domanda o parole chiave (stemming automatico)"),
+    k: int = Field(5, description="Numero risultati", ge=1, le=25),
+    agent: str = Field("", description="Filtro agente (vuoto = tutti)"),
+    kind: str = Field("", description="Filtro kind (vuoto = tutti)"),
+    since_days: float = Field(0, description="Solo ultimi N giorni (0 = tutti)"),
+    tier: str = Field("curated", description="curated (default) | bulk (dump sessione)"),
+    snippet_chars: int = Field(SNIPPET_CHARS, description=f"Taglio snippet (0 = intero, default {SNIPPET_CHARS})", ge=0, le=20000),
+    session_id: str = Field("", description="Filtro sessione (vuoto = tutte)"),
+    order: str = Field("rank", description="rank (rilevanza) | recent (piu' recenti)"),
+    mode: str = Field("full", description="full (snippet) | index (metadati + titolo 120 char)"),
+    context_any_kind: bool = Field(False, description="True = vicini di contesto anche di kind diverso"),
+) -> str:
+    """Retrieval multi-ramo RRF (BM25, grafo, recenza, semantico se attivo) con
+    filtri stretti su tutti i rami e vicini. Ritorna snippet, coverage,
+    est_tokens e confidence lessicale (alta|media|bassa). Logga telemetria."""
+    try:
+        res, conf, cov = mem.recall_with_confidence(
+            query, k=k, agent=agent or None, kind=kind or None,
+            since_days=since_days or None,
+            tier="bulk" if tier == "bulk" else "curated", caller=_agent(""),
+            session_id=session_id or None, order=order or "rank",
+            context_any_kind=bool(context_any_kind))
+    except Exception as e:
+        return _err(e)
     if not res:
-        return _j({"results": [], "hint": "Nessun match. Prova keyword diverse o memory_get_state."})
+        return _j({"results": [], "confidence": conf, "max_coverage": cov,
+                   "order": order, "mode": mode, "session_id": session_id or None,
+                   "hint": "Nessun match nel tier curato. Prova parole diverse, "
+                           "graph_query(entita) se cerchi un fatto, oppure "
+                           "tier='bulk' per i dump di sessione."})
     out = []
     for r in res:
-        d = vars(r).copy()
-        d.update(_snippet(d["content"], snippet_chars))
+        d = {"id": r.id, "ts": r.ts, "agent": r.agent, "kind": r.kind,
+             "tags": r.tags, "score": r.score, "coverage": r.coverage,
+             "branches": r.branches, "est_tokens": r.est_tokens,
+             "session_id": r.session_id, "source_kind": r.source_kind,
+             "trust": r.trust}
+        if r.context_of:
+            d["context_of"] = r.context_of
+        if mode == "index":
+            d.pop("tags", None)
+            d["title"] = " ".join(r.content.split())[:120]
+        else:
+            d.update(_snippet(r.content, snippet_chars))
         out.append(d)
-    payload = {"results": out}
+    payload = {"results": out, "confidence": conf, "max_coverage": cov,
+               "order": order, "mode": mode, "session_id": session_id or None}
+    if conf == "bassa":
+        payload["warning"] = (
+            "SOSTEGNO DEBOLE: nessun episodio contiene la maggior parte dei "
+            "termini della domanda. Probabilmente la risposta non e' in "
+            "archivio. NON affermarla come nota: dillo all'utente, o verifica "
+            "altrove prima di rispondere.")
     if any(o.get("truncated") for o in out):
-        payload["hint"] = "Risultati troncati: testo integrale con memory_get_episode(id, offset=...)."
+        payload["hint"] = ("Risultati troncati: testo integrale con "
+                           "memory_get_episode(id, offset=...).")
     return _j(payload)
 
 
-@mcp.tool(annotations={"title": "Leggi episodio", "readOnlyHint": True, "idempotentHint": True})
+@mcp.tool(annotations={"title": "Leggi episodio", "readOnlyHint": True,
+                       "idempotentHint": True})
 def memory_get_episode(
-    episode_id: int = Field(..., description="Id dell'episodio (da recall o da puntatori ep:N in STATE.md)"),
-    max_chars: int = Field(EPISODE_MAX_CHARS, description=f"Massimo caratteri restituiti (0 = tutto, sconsigliato sui dump). Default {EPISODE_MAX_CHARS}", ge=0, le=200000),
-    offset: int = Field(0, description="Offset in caratteri per paginare episodi lunghi", ge=0),
-    grep: str = Field("", description="Se valorizzato: invece del testo integrale restituisce solo le righe che contengono la stringa (case-insensitive), con 3 righe di contesto attorno"),
+    episode_id: int = Field(..., description="Id episodio"),
+    max_chars: int = Field(EPISODE_MAX_CHARS, description=f"Max caratteri (0 = tutto, default {EPISODE_MAX_CHARS})", ge=0, le=200000),
+    offset: int = Field(0, description="Offset caratteri per paginazione", ge=0),
+    grep: str = Field("", description="Filtra righe contenenti la stringa (+3 righe contesto)"),
 ) -> str:
-    """Restituisce un episodio raw dato il suo id. Gli episodi lunghi vengono
-    paginati (max_chars/offset) o filtrati (grep) per non gonfiare il contesto:
-    l'archivio resta integro, cambia solo quanto ne carichi."""
-    ep = mem.get_episode(episode_id)
-    if not ep:
-        return _j({"error": f"Episodio {episode_id} inesistente"})
-    content = ep["content"]
-    ep["total_chars"] = len(content)
-    if grep.strip():
-        lines = content.splitlines()
-        needle = grep.strip().lower()
-        keep: set[int] = set()
-        for i, ln in enumerate(lines):
-            if needle in ln.lower():
-                keep.update(range(max(0, i - 3), min(len(lines), i + 4)))
-        if not keep:
-            ep["content"] = ""
-            ep["grep_matches"] = 0
-            ep["hint"] = "Nessuna riga contiene la stringa: riprova con grep diverso o senza grep (paginato)."
+    """Legge un episodio raw paginato o filtrato con grep, incluse source_kind,
+    trust, session_id e catene parent/continuations."""
+    try:
+        ep = mem.get_episode(episode_id)
+        if not ep:
+            return _j({"error": f"Episodio {episode_id} inesistente"})
+        content = ep["content"]
+        ep["total_chars"] = len(content)
+        for key in ("source_kind", "trust", "session_id", "parent_episode_id",
+                    "continuations"):
+            ep.setdefault(key, None)
+        if grep.strip():
+            lines = content.splitlines()
+            needle = grep.strip().lower()
+            keep: set[int] = set()
+            for i, ln in enumerate(lines):
+                if needle in ln.lower():
+                    keep.update(range(max(0, i - 3), min(len(lines), i + 4)))
+            ep["grep_matches"] = sum(1 for ln in lines if needle in ln.lower())
+            if not keep:
+                ep["content"] = ""
+                ep["hint"] = "Nessuna riga contiene la stringa."
+                return _j(ep)
+            chunks, prev, blocks = [], None, 0
+            for i in sorted(keep):
+                if prev is not None and i > prev + 1:
+                    blocks += 1
+                    if blocks >= GREP_MAX_BLOCKS:
+                        chunks.append(f"[... altri {ep['grep_matches'] - blocks} "
+                                      f"blocchi: affina il grep]")
+                        break
+                    chunks.append("[...]")
+                chunks.append(lines[i])
+                prev = i
+            text = "\n".join(chunks)
+            # max_chars vale anche qui: prima il ramo grep lo ignorava e poteva
+            # restituire quasi l'intero dump da 16 KB.
+            if max_chars and len(text) > max_chars:
+                text = text[:max_chars] + "\n[... troncato]"
+            ep["content"] = text
             return _j(ep)
-        chunks, prev = [], None
-        for i in sorted(keep):
-            if prev is not None and i > prev + 1:
-                chunks.append("[...]")
-            chunks.append(lines[i])
-            prev = i
-        ep["content"] = "\n".join(chunks)
-        ep["grep_matches"] = sum(1 for ln in lines if needle in ln.lower())
+        if offset:
+            content = content[offset:]
+        if max_chars and len(content) > max_chars:
+            ep["content"] = content[:max_chars]
+            ep["truncated"] = True
+            ep["next_offset"] = offset + max_chars
+            ep["hint"] = f"Troncato: continua con offset={offset + max_chars} o filtra con grep."
+        else:
+            ep["content"] = content
         return _j(ep)
-    if offset:
-        content = content[offset:]
-    if max_chars and len(content) > max_chars:
-        ep["content"] = content[:max_chars]
-        ep["truncated"] = True
-        ep["next_offset"] = offset + max_chars
-        ep["hint"] = f"Troncato a {max_chars} chars: continua con offset={offset + max_chars} o filtra con grep."
-    else:
-        ep["content"] = content
-    return _j(ep)
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Asserisci fatto", "readOnlyHint": False, "destructiveHint": False})
+@mcp.tool(annotations={"title": "Cerca nei dump di sessione", "readOnlyHint": False,
+                       "idempotentHint": True})
+def memory_search_transcripts(
+    query: str = Field(..., description="Testo da cercare nei dump bulk"),
+    k: int = Field(5, ge=1, le=20),
+    session_id: str = Field("", description="Filtro sessione (vuoto = tutte)"),
+) -> str:
+    """Cerca nei dump di sessione (tier bulk, chunk redatti). Ogni risultato
+    include archive_path verso il file originale completo."""
+    try:
+        res = mem.recall(query, k=k, tier="bulk", with_context=False,
+                         session_id=session_id or None, caller=_agent(""))
+        archives = {r["session_id"]: r["archive_path"] for r in mem.con.execute(
+            "SELECT session_id, archive_path FROM raw_sources")}
+        return _j({"results": [
+            {"episode_id": r.id, "id": r.id, "ts": r.ts, "agent": r.agent,
+             "score": r.score, "session_id": r.session_id,
+             "archive_path": archives.get(r.session_id),
+             "content": r.content[:900]} for r in res],
+            "session_id": session_id or None})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Intorno di un episodio", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_episode_timeline(
+    anchor_id: int = Field(..., description="Id episodio centrale"),
+    before: int = Field(3, description="Episodi precedenti (max 20)", ge=0, le=20),
+    after: int = Field(3, description="Episodi successivi (max 20)", ge=0, le=20),
+    max_chars: int = Field(160, description="Taglio preview per riga", ge=20, le=2000),
+) -> str:
+    """Indice compatto degli episodi vicini (stessa sessione o agente)."""
+    try:
+        return _j(mem.episode_timeline(anchor_id, before=before, after=after,
+                                       max_chars=max_chars))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Leggi piu' episodi sotto budget", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_get_episodes(
+    ids: str = Field(..., description="Id CSV in ordine di priorita' (max 50)"),
+    total_max_chars: int = Field(8000, description="Budget totale caratteri", ge=100, le=200000),
+    per_item_max_chars: int = Field(0, description="Taglio per item (0 = nessuno)", ge=0),
+) -> str:
+    """Legge un batch di episodi sotto budget totale (riporta eventuali omitted/truncated)."""
+    try:
+        idl = [int(x) for x in ids.split(",") if x.strip()]
+        return _j(mem.get_episodes(idl, total_max_chars=total_max_chars,
+                                   per_item_max_chars=per_item_max_chars))
+    except Exception as e:
+        return _err(e)
+
+
+# --------------------------------------------------------------------- fatti
+
+@mcp.tool(annotations={"title": "Asserisci fatto", "readOnlyHint": False,
+                       "destructiveHint": False})
 def memory_assert_fact(
-    subject: str = Field(..., description="Entita', es. 'customer Rossi', 'product-42 listing'"),
-    predicate: str = Field(..., description="Relazione, es. 'prezzo', 'stato', 'preferisce'"),
-    object: str = Field(..., description="Valore, es. '850 EUR', 'in trattativa'"),
+    subject: str = Field(..., description="Nome entita'"),
+    predicate: str = Field(..., description="Slot noto (STATE|VERSION|OWNER|CONTACT|PRICE|LOCATION|ROUTING|POLICY|DEADLINE|IDENTIFIER|URL|ROLE|QUANTITY|CREDENTIAL_REF|NOTE) o relazione"),
+    object: str = Field(..., description="Valore atomico (<=160 chars)"),
     confidence: float = Field(0.8, ge=0, le=1),
-    agent: str = Field("", description="Vuoto = namespace del server"),
-    source_episode_id: int = Field(0, description="Id episodio di provenienza (0 = nessuno)"),
-    pinned: bool = Field(False, description="True = sempre visibile in STATE.md"),
+    agent: str = Field("", description="Vuoto = namespace"),
+    source_episode_id: int = Field(0, description="Id episodio provenance (0 = nessuno)"),
+    pinned: bool = Field(False, description="True = sempre visibile in STATE"),
+    keys: str = Field("", description="Chiavi forti CSV, es. 'telefono=+39...,sku=...'"),
+    ttl_days: float = Field(0, description="Scadenza in giorni (0 = permanente)"),
+    source_kind: str = Field("chat", description="chat|user|file|command|repo|web|email|dm|pdf (trust effettivo = max con source_episode)"),
+    object_is_entity: bool = Field(False, description="True = collega subject->object come entita' (slot RELATION)"),
 ) -> str:
-    """Upsert temporale: se il fatto (subject,predicate) esiste con altro valore,
-    il vecchio viene chiuso con timestamp, non cancellato. La storia resta
-    interrogabile con include_history. Cosi' un agente non puo' degradare la
-    conoscenza di un altro: puo' solo aggiornarla in modo tracciabile."""
-    r = mem.assert_fact(subject, predicate, object, confidence=confidence,
-                        agent=_agent(agent), source_episode_id=source_episode_id or None,
-                        pinned=pinned)
-    return _j(r)
+    """Upsert temporale: chiude il valore precedente nello stesso slot invece di
+    cancellarlo. Rifiuta valori >160 chars, source_episode mancanti o fonti
+    esterne (trust 2) non verificate."""
+    try:
+        import time as _t
+        kd = {}
+        for part in keys.split(","):
+            if "=" in part:
+                a, b = part.split("=", 1)
+                if a.strip() and b.strip():
+                    kd[a.strip()] = b.strip()
+        ag = _agent(agent, write=True)
+        r = mem.assert_fact(subject, predicate, object, confidence=confidence,
+                            agent=ag,
+                            source_episode_id=source_episode_id or None,
+                            pinned=pinned, keys=kd or None,
+                            valid_until=(_t.time() + ttl_days * 86400)
+                            if ttl_days else None,
+                            source_kind=source_kind,
+                            object_is_entity=bool(object_is_entity))
+        return _j(_warn_unknown(r, ag))
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Leggi fatti", "readOnlyHint": True, "idempotentHint": True})
+@mcp.tool(annotations={"title": "Leggi fatti", "readOnlyHint": True,
+                       "idempotentHint": True})
 def memory_get_facts(
-    subject: str = Field(..., description="Entita' (match parziale)"),
-    include_history: bool = Field(False, description="True = includi fatti superati con il loro periodo di validita'"),
+    subject: str = Field(..., description="Nome o alias/chiave entita'"),
+    include_history: bool = Field(False, description="True = include fatti chiusi/scaduti"),
 ) -> str:
-    """Fatti correnti (e opzionalmente storici) su un'entita'."""
-    return _j({"facts": mem.get_facts(subject, include_history=include_history)})
+    """Restituisce i fatti attivi (o storici) di un'entita' con provenance e support."""
+    try:
+        return _j({"facts": mem.get_facts(subject, include_history=include_history)})
+    except Exception as e:
+        return _err(e)
 
+
+@mcp.tool(annotations={"title": "Giudica proposta dell'LLM", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_resolve_proposal(
+    proposal_id: int = Field(..., description="Id proposta (da memory_health)"),
+    decision: str = Field(..., description="accept | reject"),
+    reason: str = Field("", description="Motivazione"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Approva o rifiuta una proposta LLM in conflitto con un fatto esistente."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.resolve_proposal(proposal_id, decision, a,
+                                                     reason), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Ritratta fatto", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_retract_fact(
+    edge_id: int = Field(..., description="Id fatto (da memory_get_facts)"),
+    reason: str = Field(..., description="Motivo della ritrattazione (obbligatorio)"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Chiude un fatto errato (imposta invalid_at) e registra un episodio decision."""
+    try:
+        a = _agent(agent, write=True)
+        with mem.write():
+            out = mem.graph.retract_edge(edge_id, reason)
+            if "error" not in out:
+                mem.remember(f"[RITRATTAZIONE fatto {edge_id}] {out.get('fact','')} "
+                             f"-- motivo: {reason}",
+                             agent=a, kind="decision",
+                             tags=["ritrattazione"], importance=0.7)
+        return _j(_warn_unknown(out, a))
+    except Exception as e:
+        return _err(e)
+
+
+# ------------------------------------------------------------------- lezioni
 
 @mcp.tool(annotations={"title": "Salva lezione", "readOnlyHint": False})
 def memory_add_lesson(
-    lesson: str = Field(..., description="Euristica riusabile, es. 'Buyers who ask to pay cash on delivery are almost always scams'"),
-    agent: str = Field("", description="Vuoto = namespace del server"),
-    scope: str = Field("global", description="'global' oppure nome agente/dominio"),
+    lesson: str = Field(..., description="Regola riusabile ('quando X, fai Y')"),
+    agent: str = Field("", description="Vuoto = namespace"),
+    scope: str = Field("global", description="global o nome agente/dominio"),
+    source_kind: str = Field("chat", description="chat|user|file|command|repo (fonti esterne rifiutate)"),
 ) -> str:
-    """Memorizza una lezione appresa, condivisa tra tutti gli agenti.
-    E' il meccanismo di auto-miglioramento: gli errori di un agente
-    diventano euristiche per tutti."""
-    return _j({"lesson_id": mem.add_lesson(lesson, agent=_agent(agent), scope=scope)})
+    """Salva una lezione riusabile condivisa (con redazione segreti)."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown({"lesson_id": mem.add_lesson(
+            lesson, agent=a, scope=scope, source_kind=source_kind)}, a))
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Leggi lezioni", "readOnlyHint": True})
+@mcp.tool(annotations={"title": "Leggi lezioni", "readOnlyHint": False,
+                       "idempotentHint": True})
 def memory_get_lessons(
-    scope: str = Field("", description="Filtra per scope (vuoto = solo global + tutte)"),
+    scope: str = Field("", description="Filtro scope/dominio (vuoto = global + pertinenti)"),
     limit: int = Field(20, ge=1, le=100),
+    include_candidates: bool = Field(False, description="True = include candidate notturne non promosse"),
 ) -> str:
-    """Lezioni attive, ordinate per utilizzo."""
-    return _j({"lessons": mem.get_lessons(scope=scope or None, limit=limit)})
+    """Lezioni attive ordinate per used_count. Incrementa shown_count."""
+    try:
+        return _j({"lessons": mem.get_lessons(scope=scope or None, limit=limit,
+                                              include_candidates=include_candidates)})
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Stato (warm layer)", "readOnlyHint": True})
+@mcp.tool(annotations={"title": "Promuovi lezione candidata", "readOnlyHint": False})
+def memory_promote_lesson(
+    lesson_id: int = Field(..., description="Id lezione candidata"),
+    reason: str = Field(..., description="Motivo promozione (obbligatorio)"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Promuove una lezione candidata rendendola attiva in STATE/compiler."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.promote_lesson(lesson_id, reason, a), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Lezione utile", "readOnlyHint": False})
+def memory_lesson_used(
+    lesson_id: int = Field(..., description="Id lezione applicata"),
+    episode_id: int = Field(0, description="Episodio applicazione (0 = nessuno)"),
+) -> str:
+    """Registra che una lezione e' stata applicata (incrementa used_count)."""
+    try:
+        return _j(mem.lesson_used(lesson_id, episode_id or None))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Ritira lezione", "readOnlyHint": False})
+def memory_retire_lesson(
+    lesson_id: int = Field(...),
+    reason: str = Field(..., description="Motivo ritiro (obbligatorio)"),
+    agent: str = Field(""),
+) -> str:
+    """Disattiva una lezione superata senza cancellarla (episodio decision)."""
+    try:
+        a = _agent(agent, write=True)
+        with mem.write():
+            out = mem.retire_lesson(lesson_id, reason)
+            if "error" not in out:
+                mem.remember(f"[LEZIONE RITIRATA L{lesson_id}] {reason}",
+                             agent=a, kind="decision",
+                             tags=["lezione-ritirata"], importance=0.6)
+        return _j(_warn_unknown(out, a))
+    except Exception as e:
+        return _err(e)
+
+
+# --------------------------------------------------------------------- stato
+
+@mcp.tool(annotations={"title": "Stato (warm layer)", "readOnlyHint": True,
+                       "idempotentHint": True})
 def memory_get_state(
-    agent: str = Field("", description="Vuoto = namespace del server (o vista globale). Nome agente = include il suo working state e le lezioni scoped"),
+    agent: str = Field("", description="Agente o vuoto per namespace/globale"),
 ) -> str:
-    """Da chiamare A INIZIO SESSIONE: snapshot compatto (~1-2 KB) di fatti attivi,
-    lezioni e puntatori a decisioni recenti. Sostituisce il caricamento dello
-    storico completo: e' un indice, i dettagli si recuperano con recall/get_episode."""
-    return mem.generate_state(agent=agent.strip() or NAMESPACE or None)
+    """Snapshot compatto a inizio sessione (fatti, lezioni, recenti, working
+    state dell'agente e puntatori ep:N). Funzione pura (nessuna scrittura)."""
+    try:
+        return mem.render_state(agent=agent.strip() or NAMESPACE or None)
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Aggiorna working state", "readOnlyHint": False, "idempotentHint": True})
+@mcp.tool(annotations={"title": "Aggiorna working state", "readOnlyHint": False,
+                       "idempotentHint": True})
 def update_state(
-    agent: str = Field("", description="Nome agente proprietario (vuoto = namespace del server)"),
-    key: str = Field(..., description="Chiave: current_task|open_loops|blockers|next_step|scratch o custom"),
-    value: str = Field(..., description="Nuovo valore (sostituisce il precedente). Stringa vuota = cancella la chiave"),
+    agent: str = Field("", description="Agente proprietario (vuoto = namespace)"),
+    key: str = Field(..., description="current_task|open_loops|blockers|next_step|scratch o custom"),
+    value: str = Field(..., description="Valore (vuoto = elimina chiave)"),
+    task_id: str = Field("", description="Id task proprietario"),
+    ttl_days: float = Field(0, description="Scadenza giorni (0 = mai)"),
 ) -> str:
-    """Working memory per agente: la foto CORRENTE (task, open loops, blocchi),
-    aggiornata in place. Sopravvive a restart e /clear: a inizio sessione torna
-    nello STATE per-agente. Lo storico non sta qui (usa memory_remember per i
-    checkpoint): solo l'ultima versione."""
-    return _j(mem.update_state(_agent(agent), key, value))
+    """Aggiorna il working state persistente dell'agente."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.update_state(
+            a, key, value, task_id=task_id or None, ttl_days=ttl_days or None), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Checkpoint di un task", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_task_checkpoint(
+    task_id: str = Field("", description="Id task (vuoto = 'default')"),
+    status: str = Field("", description="Stato sintetico"),
+    summary: str = Field("", description="Riassunto (diventa current_task)"),
+    next_step: str = Field("", description="Prossimo passo"),
+    resume_condition: str = Field("", description="Condizione per riprendere"),
+    blockers: str = Field("", description="Blocchi aperti"),
+    open_loops: str = Field("", description="Punti aperti"),
+    ttl_days: float = Field(0, description="Scadenza chiavi in giorni (0 = mai)"),
+    reason: str = Field("manual", description="compaction|session_end|manual"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Salva in transazione un task incompleto (episodio event + chiavi working state)."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.checkpoint_task(
+            a, task_id=task_id or "default", status=status, summary=summary,
+            next_step=next_step, resume_condition=resume_condition,
+            blockers=blockers, open_loops=open_loops,
+            ttl_days=ttl_days or None, reason=reason or "manual"), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Chiudi un task", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_task_complete(
+    task_id: str = Field("", description="Id task (vuoto = 'default')"),
+    result: str = Field(..., description="Esito finale e file toccati (obbligatorio)"),
+    facts_note: str = Field("", description="Promemoria fatti gia' asseriti"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Chiude atomicamente un task: scrive episodio result e pulisce le sole
+    chiavi di working state del task."""
+    try:
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(mem.complete_task(
+            a, task_id=task_id or "default", result=result,
+            facts_note=facts_note), a))
+    except Exception as e:
+        return _err(e)
+
+
+# --------------------------------------------------------------------- grafo
+
+@mcp.tool(annotations={"title": "Interroga il grafo", "readOnlyHint": True})
+def graph_query(
+    entity: str = Field(..., description="Nome, alias o chiave entita'"),
+    hops: int = Field(1, description="0 = sola entita', 1-3 = vicini collegati", ge=0, le=3),
+    as_of_valid: str = Field("", description="ISO YYYY-MM-DD (valid time)"),
+    as_of_known: str = Field("", description="ISO YYYY-MM-DD (transaction time)"),
+) -> str:
+    """Knowledge graph bi-temporale con provenance [ep:id]. as_of_valid filtra
+    la validita' nel mondo; as_of_known filtra cio' che era noto a quella data."""
+    try:
+        ts = _iso_ts(as_of_valid, "as_of_valid") if as_of_valid.strip() else None
+        ks = _iso_ts(as_of_known, "as_of_known") if as_of_known.strip() else None
+        if hops == 0:
+            out = mem.graph.get_entity(entity, include_edges=True, at_time=ts,
+                                       known_at=ks)
+            return _j(out or {"error": f"Entita' '{entity}' non trovata"})
+        out = mem.graph.neighborhood(entity, hops=hops, at_time=ts, known_at=ks)
+        if not out["entities"]:
+            return _j({"error": f"Entita' '{entity}' non trovata"})
+        return _j(out)
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Storia di un fatto", "readOnlyHint": True})
+def memory_timeline(
+    entity: str = Field(..., description="Nome entita'"),
+    slot: str = Field("", description="Filtro slot, es. STATE|PRICE (vuoto = tutti)"),
+) -> str:
+    """Cronologia completa dei fatti di un'entita', inclusi quelli chiusi."""
+    try:
+        hit = mem.graph.resolve_entity(entity, create=False)
+        if not hit:
+            return _j({"error": f"Entita' '{entity}' non trovata"})
+        fam = mem.graph._family(hit["id"])
+        ph = ",".join("?" * len(fam))
+        sql = (f"SELECT e.id, e.slot, e.aspect, e.relation, e.value, e.confidence, "
+               f"e.valid_at, e.invalid_at, e.valid_until, e.created_at, "
+               f"e.expired_at, e.agent, e.source_episode_id, e.provenance_kind, "
+               f"e.trust, e.source_kind, e.support_count, e.needs_review "
+               f"FROM edges e WHERE e.source_id IN ({ph})")
+        params = list(fam)
+        if slot.strip():
+            sql += " AND e.slot = ?"
+            params.append(slot.strip().upper())
+        sql += " ORDER BY e.valid_at ASC, e.id ASC"
+        rows = []
+        for r in mem.con.execute(sql, params):
+            d = dict(r)
+            d["support_episode_ids"] = mem.graph.support_episode_ids(d["id"])
+            rows.append(d)
+        return _j({"entity": hit["name"], "history": rows})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Risolvi fusione entita'", "readOnlyHint": False})
+def memory_resolve_merge(
+    queue_id: int = Field(..., description="Id fusione (da memory_health)"),
+    decision: str = Field(..., description="accept | reject | distinct"),
+) -> str:
+    """Giudica una fusione entita' in coda (accept reversibile, reject, distinct)."""
+    try:
+        return _j(mem.graph.judge_merge(queue_id, decision=decision))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Revoca alias entita'", "readOnlyHint": False})
+def memory_revoke_alias(
+    alias: str = Field(..., description="Alias da rimuovere"),
+    entity_id: int = Field(0, description="Id entita' (0 = tutte)"),
+) -> str:
+    """Rimuove un alias entita' errato."""
+    try:
+        return _j(mem.graph.revoke_alias(alias, entity_id or None))
+    except Exception as e:
+        return _err(e)
+
+
+# ------------------------------------------------------------------ diagnosi
+
+@mcp.tool(annotations={"title": "Igiene dell'archivio", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_health() -> str:
+    """Metriche di salute, code (merges/proposals), anomalie e stato semantico."""
+    try:
+        return _j(mem.health())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Statistiche", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_stats() -> str:
+    """Dimensioni e contatori dell'archivio."""
+    try:
+        return _j(mem.stats())
+    except Exception as e:
+        return _err(e)
 
 
 @mcp.tool(annotations={"title": "Consolidazione (sleep cycle)", "readOnlyHint": False})
 def memory_consolidate(
-    deep: bool = Field(False, description="True = include la fase 2 LLM (promozione episodico->semantico via CLI abbonamento, ~1-3 min). False = solo fase 1 deterministica (veloce)"),
+    deep: bool = Field(False, description="True = include fase 2 LLM; False = solo fase 1 deterministica"),
 ) -> str:
-    """Ciclo di consolidazione da eseguire in idle (o via cron): promuove i
-    fatti caldi, ritira lezioni inutilizzate, rigenera STATE.md globale e
-    per-agente, WAL checkpoint. Con deep=true un modello economico estrae
-    edges/lezioni dagli episodi recenti (proposte tracciate, confidence cap
-    0.6, mai cancellazioni). Non tocca mai gli episodi raw."""
-    from sleep import SleepCycle
-    sc = SleepCycle(mem)
-    return _j(sc.run_nightly() if deep else sc.phase1())
+    """Esegue il consolidamento (decay, pin, TTL, STATE; fase 2 LLM se deep=True)."""
+    try:
+        from sleep import SleepCycle
+        sc = SleepCycle(mem)
+        return _j(sc.run_nightly() if deep else sc.phase1())
+    except Exception as e:
+        return _err(e)
 
 
-@mcp.tool(annotations={"title": "Interroga il grafo", "readOnlyHint": True})
-def graph_query(
-    entity: str = Field(..., description="Nome entita' (resolution automatica: alias, nome normalizzato) es. 'customer Rossi', 'flight AZ1234'"),
-    hops: int = Field(1, description="Profondita' vicinato: 0 = solo l'entita' con i suoi edges, 1-3 = entita' collegate", ge=0, le=3),
-    at_time: str = Field("", description="Query point-in-time, ISO date 'YYYY-MM-DD' (vuoto = conoscenza attuale): cosa sapevamo a quella data"),
-) -> str:
-    """Knowledge graph temporale: entita' tipizzate (client, product, order,
-    travel, agent, project) e relazioni bi-temporali con provenance [ep:id].
-    I fatti contraddetti non vengono cancellati: vengono chiusi con timestamp,
-    quindi at_time permette audit retrospettivi."""
-    ts = None
-    if at_time.strip():
-        import time as _t
-        ts = _t.mktime(_t.strptime(at_time.strip(), "%Y-%m-%d")) + 86399
-    if hops == 0:
-        out = mem.graph.get_entity(entity, include_edges=True, at_time=ts)
-        return _j(out or {"error": f"Entita' '{entity}' non trovata"})
-    out = mem.graph.neighborhood(entity, hops=hops, at_time=ts)
-    if not out["entities"]:
-        return _j({"error": f"Entita' '{entity}' non trovata"})
-    return _j(out)
-
-
-@mcp.tool(annotations={"title": "Compila contesto", "readOnlyHint": True, "idempotentHint": True})
+@mcp.tool(annotations={"title": "Compila contesto", "readOnlyHint": True,
+                       "idempotentHint": True})
 def compile_context(
-    agent: str = Field("", description="Nome agente per cui compilare (vuoto = namespace del server)"),
-    task: str = Field("", description="Task frame corrente: obiettivo, vincoli, condizione di completamento"),
-    query: str = Field("", description="Query di retrieval per la sezione recall (vuoto = nessun recall)"),
-    turns_json: str = Field("", description='Ultimi turni come JSON array, es. [{"role":"user","content":"..."}] (vuoto = nessuno)'),
-    budget: int = Field(15000, description="Budget token totale", ge=500, le=100000),
+    agent: str = Field("", description="Agente target (vuoto = namespace)"),
+    task: str = Field("", description="Task corrente"),
+    query: str = Field("", description="Query per la sezione recall (vuoto = nessuno)"),
+    turns_json: str = Field("", description='Turni come array JSON [{"role":"user","content":"..."}]'),
+    budget: int = Field(15000, description="Budget token totale (sul testo reso)", ge=500, le=100000),
+    task_id: str = Field("", description="Id task corrente (include task:<id>:*)"),
 ) -> str:
-    """Compila il contesto come ARTEFATTO DETERMINISTICO sotto budget token fisso.
-    Output: 'stable' (protocol+lessons+facts, byte-stabile, da iniettare a inizio
-    sessione per il prompt caching) + 'volatile' (task+recall+turni+recite, per
-    turno). Funzione pura: non scrive mai sul DB. stable_hash verifica la
-    stabilita' del prefisso tra chiamate."""
-    turns = json.loads(turns_json) if turns_json.strip() else []
-    ctx = compiler.compile(_agent(agent), task=task or None, query=query or None,
-                           turns=turns, budget=budget)
-    return _j(ctx.to_dict())
-
-
-@mcp.tool(annotations={"title": "Statistiche", "readOnlyHint": True, "idempotentHint": True})
-def memory_stats() -> str:
-    """Dimensioni e contatori dell'archivio."""
-    return _j(mem.stats())
+    """Compila contesto deterministico sotto budget: 'stable' (cacheable) +
+    'volatile' (task/recall/turni), con total_tokens, sources e omitted."""
+    try:
+        turns = json.loads(turns_json) if turns_json.strip() else []
+        if not isinstance(turns, list):
+            return _j({"error": "turns_json deve essere un array JSON"})
+    except json.JSONDecodeError as e:
+        return _j({"error": f"turns_json non e' JSON valido: {e}"})
+    try:
+        ctx = compiler.compile(_agent(agent), task=task or None,
+                               query=query or None, turns=turns, budget=budget,
+                               task_id=task_id or None)
+        return _j(ctx.to_dict())
+    except Exception as e:
+        return _err(e)
 
 
 if __name__ == "__main__":
@@ -292,7 +751,10 @@ if __name__ == "__main__":
         port = 8765
         if "--port" in sys.argv:
             port = int(sys.argv[sys.argv.index("--port") + 1])
-        mcp.settings.host = "0.0.0.0"
+        # 127.0.0.1 e non 0.0.0.0: un bridge MCP non autenticato in ascolto su
+        # tutte le interfacce espone in scrittura l'intera memoria condivisa a
+        # chiunque sia sulla rete locale.
+        mcp.settings.host = os.environ.get("VIVAMEM_HTTP_HOST", "127.0.0.1")
         mcp.settings.port = port
         mcp.run(transport="streamable-http")
     else:

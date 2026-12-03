@@ -56,15 +56,15 @@ def test_crud(tmp):
 def test_isolation(tmp):
     print("\n[2] Per-agent isolation: state and scoped lessons")
     mem = fresh(tmp)
-    mem.update_state("claude-code", "current_task", "handle pending inbox")
-    mem.update_state("claude-code", "open_loops", "quote customer Rossi expires 18:00")
-    mem.update_state("codex", "current_task", "refactoring worker service")
+    mem.update_state("claude-code", "current_task", "rispondere DM Acme")
+    mem.update_state("claude-code", "open_loops", "quote Nord Vela scade 18:00")
+    mem.update_state("codex", "current_task", "refactoring listings agent")
     mem.add_lesson("lezione globale", scope="global")
     mem.add_lesson("lezione solo claude", scope="claude-code")
     mem.add_lesson("lezione solo codex", scope="codex")
     s = mem.generate_state(agent="claude-code")
-    check("own working state in", "handle pending inbox" in s)
-    check("other agent's state out", "refactoring worker" not in s)
+    check("own working state in", "rispondere DM Acme" in s)
+    check("other agent's state out", "refactoring listings" not in s)
     check("global + own lessons in", "lezione globale" in s and "lezione solo claude" in s)
     check("other agent's lesson out", "lezione solo codex" not in s)
     p = Path(mem.state_path).parent / "state" / "STATE-claude-code.md"
@@ -81,7 +81,7 @@ def test_stale_marker(tmp):
                     (time.time() - 10 * 86400,))
     mem.con.commit()
     s = mem.generate_state(agent="claude-code")
-    check("stale marker rendered", "(stale, set 10d ago)" in s, s)
+    check("stale marker rendered", "(stale, 10d)" in s, s)
     check("key still present (no auto-delete)",
           len(mem.get_agent_state("claude-code")) == 1)
 
@@ -139,9 +139,12 @@ def test_hook_injection(tmp):
     mem.update_state("claude-code", "current_task", "hook smoke test")
     env = {**os.environ, "VIVAMEM_DB": mem.db_path,
            "VIVAMEM_STATE": mem.state_path,
+           "VIVAMEM_HOME": str(Path(__file__).parent),   # il core di QUESTO checkout
            "VIVAMEM_HOOKS_LOG": os.path.join(tmp, "hooks.log")}
     hook = str(Path(__file__).parent / "hooks" / "session_start.py")
-    py = str(Path(__file__).parent / ".venv" / "bin" / "python")
+    # l'interprete che esegue la suite: un worktree puo' non avere .venv
+    venv = Path(__file__).parent / ".venv" / "bin" / "python"
+    py = str(venv) if venv.exists() else sys.executable
     out_agent = subprocess.run(
         [py, hook], env={**env, "VIVAMEM_AGENT": "claude-code"},
         capture_output=True, text=True, timeout=15).stdout

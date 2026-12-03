@@ -1,0 +1,28 @@
+[project]
+name = "vivamem"
+version = "3.2.0"
+description = "Memoria condivisa persistente per agenti AI su un solo file SQLite (WAL): archivio append-only, grafo temporale, compiler di contesto, ciclo notturno."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "mcp>=1.2,<2",
+    "tiktoken",
+]
+
+[project.optional-dependencies]
+# Ramo semantico: senza queste tre VivaMem funziona identico, con il quarto
+# ramo del retrieval spento e dichiarato in memory_health().semantic.
+semantic = [
+    "sqlite-vec==0.1.9",
+    "model2vec",
+    "numpy",
+]
+
+[tool.vivamem]
+# Interprete verificato in fase di implementazione (2026-09-06): vedi
+# .python-version e requirements.lock (pip freeze della venv reale).
+python_verified = "3.14.7"
+schema_version = 6
+# Le suite sono script (nessun pytest): run_tests.sh le esegue tutte.
+test_runner = "./run_tests.sh"

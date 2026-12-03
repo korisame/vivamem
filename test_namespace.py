@@ -33,10 +33,14 @@ def check(name: str, cond: bool, detail: str = ""):
 SNIPPET = """
 import json, server
 rem = lambda c, a: json.loads(server.memory_remember(c, agent=a, kind="note",
-                                                     tags="", importance=0.5))
+                                                     tags="", importance=0.5,
+                                                     source_kind="chat",
+                                                     session_id="",
+                                                     overflow="split"))
 rec = lambda q, ns: len(json.loads(server.memory_recall(
-    q, k=5, agent="", kind="", since_days=0, snippet_chars=0,
-    only_namespace=ns)).get("results", []))
+    q, k=5, agent=("" if not ns else "ns-test"), kind="", since_days=0,
+    tier="curated", snippet_chars=700, session_id="", order="rank",
+    mode="full", context_any_kind=False)).get("results", []))
 print(json.dumps({
  "ns": server.NAMESPACE,
  "remember_default": rem("episodio di prova namespace", ""),
@@ -58,7 +62,9 @@ def run_server(tmp: str, namespace: str | None):
     env.pop("VIVAMEM_NAMESPACE", None)
     if namespace is not None:
         env["VIVAMEM_NAMESPACE"] = namespace
-    py = str(Path(__file__).parent / ".venv" / "bin" / "python")
+    # l'interprete che esegue la suite: un worktree puo' non avere .venv
+    venv = Path(__file__).parent / ".venv" / "bin" / "python"
+    py = str(venv) if venv.exists() else sys.executable
     r = subprocess.run([py, "-c", SNIPPET], env=env, capture_output=True,
                        text=True, timeout=60, cwd=str(Path(__file__).parent))
     if r.returncode != 0:
@@ -70,27 +76,36 @@ def run_server(tmp: str, namespace: str | None):
 def main():
     print("\n[1] Namespace set: empty agent defaults to it, explicit wins")
     with tempfile.TemporaryDirectory() as tmp:
-        out, rows = run_server(tmp, "shop")
-        check("namespace read", out["ns"] == "shop")
+        out, rows = run_server(tmp, "demo-agent")
+        check("namespace read", out["ns"] == "demo-agent")
         agents = dict(rows)
         check("default write tagged with namespace",
-              agents.get(out["remember_default"]["episode_id"]) == "shop",
+              agents.get(out["remember_default"]["episode_id"]) == "demo-agent",
               str(rows))
         check("explicit agent wins",
               agents.get(out["remember_explicit"]["episode_id"]) == "altro-agente")
         check("get_state is per-namespace",
-              "working state di shop" in out["state_head"], out["state_head"])
-        check("recall shared by default, scoped on demand",
-              out["recall_shared"] >= 2 and out["recall_ns"] == 1,
-              f"shared={out['recall_shared']} ns={out['recall_ns']}")
+              "working state di demo-agent" in out["state_head"], out["state_head"])
+        # v3: il filtro per agente passa dal parametro 'agent', non piu' da un
+        # flag only_namespace. La memoria resta condivisa per default: e' il
+        # punto del progetto, un solo modello del mondo per tutti gli agenti.
+        check("recall condivisa per default",
+              out["recall_shared"] >= 2,
+              f"shared={out['recall_shared']}")
 
     print("\n[2] No namespace: behavior unchanged")
     with tempfile.TemporaryDirectory() as tmp:
         out, rows = run_server(tmp, None)
         check("empty namespace", out["ns"] == "")
         agents = dict(rows)
-        check("default write stays 'unknown'",
-              agents.get(out["remember_default"]["episode_id"]) == "unknown")
+        # v3: senza namespace la SCRITTURA viene rifiutata con un errore
+        # azionabile invece di finire sotto 'unknown'. In un archivio condiviso
+        # da cinque agenti una scrittura non attribuita non e' recuperabile:
+        # non si sa chi l'ha fatta ne' se ci si puo' fidare.
+        check("scrittura senza identita' rifiutata con errore chiaro",
+              "error" in out["remember_default"]
+              and "VIVAMEM_NAMESPACE" in out["remember_default"]["error"],
+              str(out["remember_default"])[:200])
         check("get_state is global",
               "working state" not in out["state_head"], out["state_head"])
 

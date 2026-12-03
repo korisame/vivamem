@@ -1,5 +1,21 @@
 __pycache__/
 .venv/
 *.log
+*.log.*
 backups/
 _source_files.zip
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-*
+*.DS_Store
+*.log
+bench/
+eval/golden.jsonl
+bench/
+eval/*.json
+# Il golden set privato non entra MAI nel repo (EVL-02, C10): il file e'
+# stato rimosso deliberatamente e non va ricostruito. L'eval in-repo usa
+# eval/golden_synthetic.jsonl.
+eval/golden.jsonl

@@ -1,0 +1,48 @@
+# golden SINTETICO (EVL-03): misura di CONTRATTO su eval/synthetic_corpus.py, non qualita' del retrieval reale.
+# Le etichette @nome si risolvono da meta 'syn:<nome>' scritte dal corpus. Nessun dato reale.
+{"id": "lex-01", "cat": "lessicale", "q": "licenza compro oro privati", "must_any": ["@decisione-oro"]}
+{"id": "lex-02", "cat": "lessicale", "q": "collana Corallo Rosso quotazione", "must_any": ["@quotazione-corallo"]}
+{"id": "lex-03", "cat": "lessicale", "q": "corriere Volpe Express indirizzo sbagliato", "must_any": ["@errore-spedizione"]}
+{"id": "lex-04", "cat": "lessicale", "q": "Falcon bracelet marketplace offers", "must_any": ["@en-decision-pricing"]}
+{"id": "lex-05", "cat": "lessicale", "q": "customs form Kazakhstan parcels", "must_any": ["@en-note-shipping"]}
+{"id": "lex-06", "cat": "lessicale", "q": "inventory sync warehouse Delta timeout", "must_any": ["@en-error-sync"]}
+{"id": "lex-07", "cat": "lessicale", "q": "volo ZZ7781 bagaglio campionario", "must_any": ["@nota-volo"]}
+{"id": "mor-01", "cat": "morfologia", "q": "posso comprare oro da un privato?", "must_any": ["@decisione-oro"]}
+{"id": "mor-02", "cat": "morfologia", "q": "quotazioni delle collane di corallo", "must_any": ["@quotazione-corallo"]}
+{"id": "mor-03", "cat": "morfologia", "q": "pubblicazione del tema del negozio", "must_any": ["@risultato-tema"]}
+{"id": "mor-04", "cat": "morfologia", "q": "spedizioni consegnate all'indirizzo errato", "must_any": ["@errore-spedizione"]}
+{"id": "mor-05", "cat": "morfologia", "q": "riprotezione dei voli per Istanbul", "must_any": ["@nota-volo"]}
+{"id": "ent-01", "cat": "entita", "q": "Progetto Corallo", "must_any": ["@risultato-tema"]}
+{"id": "ent-02", "cat": "entita", "q": "cliente Nord Stella", "must_any": ["@messaggio-cliente", "@quotazione-corallo"]}
+{"id": "ent-03", "cat": "entita", "q": "bracciale Falcon", "must_any": ["@en-decision-pricing"]}
+{"id": "ent-04", "cat": "entita", "q": "Volo ZZ7781", "must_any": ["@nota-volo"]}
+{"id": "fil-01", "cat": "filtro", "q": "magazzino Corallo conteggio", "filters": {"agent": "agent-beta", "kind": "decision"}, "must_any": ["@codex-decision-corallo"]}
+{"id": "fil-02", "cat": "filtro", "q": "magazzino Corallo conteggio", "filters": {"agent": "agent-alpha", "kind": "error"}, "must_any": ["@alpha-error-corallo"]}
+{"id": "fil-03", "cat": "filtro", "q": "magazzino Corallo conteggio", "filters": {"kind": "decision"}, "must_any": ["@codex-decision-corallo"]}
+{"id": "fil-04", "cat": "filtro", "q": "listino Falcon", "filters": {"session_id": "syn-session-aaaa1111"}, "must_any": ["@sess-a-2"]}
+{"id": "fil-05", "cat": "filtro", "q": "listino Falcon", "filters": {"session_id": "syn-session-bbbb2222"}, "must_any": ["@sess-b-1"]}
+{"id": "fil-06", "cat": "filtro", "q": "listino Falcon aggiornato", "filters": {"kind": "decision", "agent": "agent-alpha"}, "must_any": ["@sess-a-2"]}
+{"id": "fil-07", "cat": "filtro", "q": "inventario magazzino Delta pezzi", "filters": {"since_days": 30}, "must_any": ["@nuovo-inventario"]}
+{"id": "fil-08", "cat": "filtro", "q": "inventario magazzino Delta pezzi", "filters": {"agent": "agent-alpha"}, "must_any": ["@nuovo-inventario", "@vecchio-inventario"]}
+{"id": "fil-09", "cat": "filtro", "q": "Progetto Corallo", "filters": {"agent": "agent-beta"}, "must_any": ["@codex-decision-corallo"]}
+{"id": "fil-10", "cat": "filtro", "q": "Progetto Corallo", "filters": {"kind": "error"}, "must_any": ["@alpha-error-corallo"]}
+{"id": "tmp-01", "cat": "temporale", "graph": {"entity": "Progetto Corallo", "slot": "STATE", "expect_value": "pubblicato", "expect_absent": "in sviluppo"}}
+{"id": "tmp-02", "cat": "temporale", "graph": {"entity": "Progetto Corallo", "slot": "STATE", "as_of_valid_days_ago": 20, "expect_value": "in sviluppo", "expect_absent": "pubblicato"}}
+{"id": "tmp-03", "cat": "temporale", "graph": {"entity": "Progetto Corallo", "slot": "STATE", "as_of_known_days_ago": 20, "expect_value": "in sviluppo", "expect_absent": "pubblicato"}}
+{"id": "tmp-04", "cat": "temporale", "graph": {"entity": "Progetto Corallo", "slot": "STATE", "as_of_known_days_ago": 5, "expect_value": "pubblicato", "expect_absent": "in sviluppo"}}
+{"id": "tmp-05", "cat": "temporale", "graph": {"entity": "Progetto Corallo", "slot": "STATE", "as_of_valid_days_ago": 40, "expect_absent": "in sviluppo"}}
+{"id": "tmp-06", "cat": "temporale", "graph": {"entity": "bracciale Falcon", "slot": "PRICE", "expect_value": "950 EUR"}}
+{"id": "ttl-01", "cat": "ttl", "facts": {"subject": "rollback magazzino Delta", "expect_absent_value": "armato", "expect_in_history": "armato"}}
+{"id": "ttl-02", "cat": "ttl", "graph": {"entity": "rollback magazzino Delta", "slot": "STATE", "expect_absent": "armato"}}
+{"id": "ttl-03", "cat": "ttl", "facts": {"subject": "Volo ZZ7781", "expect_value": "14:35"}}
+{"id": "abs-01", "cat": "astensione", "q": "quanto costa il biglietto aereo per Osaka a dicembre"}
+{"id": "abs-02", "cat": "astensione", "q": "chi e' il responsabile della manutenzione dell'ascensore"}
+{"id": "abs-03", "cat": "astensione", "q": "password del router della sala riunioni"}
+{"id": "abs-04", "cat": "astensione", "q": "quale vino abbinare alla cena aziendale"}
+{"id": "trn-01", "cat": "transcript", "q": "listino Falcon quotazione Corallo", "filters": {"tier": "bulk", "session_id": "syn-session-aaaa1111"}, "must_any": ["@chunk-sessione-a"]}
+{"id": "trn-02", "cat": "transcript", "q": "listino Falcon quotazione Corallo", "filters": {"tier": "bulk", "session_id": "syn-session-bbbb2222"}, "must_any": ["@chunk-sessione-b"]}
+{"id": "trn-03", "cat": "transcript", "q": "listino Falcon in attesa", "filters": {"tier": "bulk"}, "must_any": ["@chunk-sessione-b"]}
+{"id": "trn-04", "cat": "transcript", "q": "chiave di test da ruotare", "filters": {"tier": "bulk", "session_id": "syn-session-aaaa1111"}, "must_any": ["@chunk-sessione-a"], "expect_absent_text": "sk-SYNTH"}
+{"id": "red-01", "cat": "redazione", "q": "connettore Delta chiave api sintetica", "must_any": ["@segreto-redatto"], "expect_absent_text": "sk-SYNTH"}
+{"id": "red-02", "cat": "redazione", "q": "chiave api ruotata ogni mese", "must_any": ["@segreto-redatto"], "expect_absent_text": "SYNTHFAKEKEY"}
+{"id": "red-03", "cat": "redazione", "q": "Chiave di test da ruotare listino", "filters": {"tier": "bulk"}, "expect_absent_text": "SYNTHFAKEKEY"}

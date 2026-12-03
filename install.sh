@@ -5,16 +5,23 @@
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DATA="${VIVAMEM_HOME:-$HOME/.vivamem}"
+VENV="$HERE/.venv"          # PKG-01: definito PRIMA di ogni uso (era indefinito)
 DRYRUN="" ; [[ "$1" == "--dry-run" ]] && DRYRUN=1
 run() { if [[ -n "$DRYRUN" ]]; then echo "[dry-run] $*"; else "$@"; fi }
 
-echo "== VivaMem 2.0 install (repo: $HERE, data: $DATA)"
+echo "== VivaMem 3.2 install (repo: $HERE, data: $DATA, venv: $VENV)"
 
-# 1. venv + deps
-if [[ ! -d "$HERE/.venv" ]]; then
-  run python3 -m venv "$HERE/.venv"
+# 1. venv + deps, dal LOCKFILE (riproducibile). requirements.lock e' il pip
+#    freeze della venv verificata; pyproject.toml dichiara i vincoli minimi.
+if [[ ! -d "$VENV" ]]; then
+  run python3 -m venv "$VENV"
 fi
-run "$HERE/.venv/bin/pip" install -q "mcp>=1.2" tiktoken
+if [[ -f "$HERE/requirements.lock" ]]; then
+  run "$VENV/bin/pip" install -q -r "$HERE/requirements.lock"
+else
+  echo "   requirements.lock assente: installo i vincoli minimi da pyproject"
+  run "$VENV/bin/pip" install -q "mcp>=1.2" tiktoken
+fi
 
 # 2. data dir + DB init (schema is created on first open; never destructive)
 run mkdir -p "$DATA/state" "$HERE/backups"
@@ -65,3 +72,29 @@ Optional per-consumer namespace: add env VIVAMEM_NAMESPACE=<name>.
 Session hooks (recommended): see INTEGRATION.md section "Hooks".
 EOF
 echo "== done"
+
+# --- VivaMem 3: ramo semantico opzionale ------------------------------------
+# Senza queste dipendenze VivaMem funziona identico, solo senza il quarto ramo
+# del retrieval. La misura storica (+4 punti di hit rate, astensione da 0,60 a
+# 0,80) e' del golden set privato del 2026-07-31 e non e' riproducibile qui.
+# Il modello va in cache huggingface (HF_HOME) con una procedura SEPARATA e
+# online (RUNBOOK.md, "Ramo semantico"): questo installer NON scarica modelli
+# e non indicizza. La prontezza si verifica con `embed.py --readiness`.
+echo "Installo le dipendenze del ramo semantico opzionale (sqlite-vec, model2vec, numpy)..."
+run "$VENV/bin/pip" install --quiet "sqlite-vec==0.1.9" model2vec numpy || \
+  echo "  (saltato: VivaMem funziona lo stesso, ramo semantico spento)"
+run "$VENV/bin/python" embed.py --readiness || \
+  echo "  ramo semantico NON pronto: vedi RUNBOOK.md, sezione 'Ramo semantico'"
+
+# --- Identita' obbligatoria dei consumatori ---------------------------------
+# Da v3 una scrittura senza VIVAMEM_NAMESPACE viene RIFIUTATA: in un archivio
+# condiviso da cinque agenti una scrittura non attribuita non e' recuperabile.
+cat <<'NOTE'
+
+IMPORTANTE: ogni consumatore MCP deve dichiarare chi e'.
+  Claude Code   ~/.claude.json        env: {"VIVAMEM_NAMESPACE": "claude-code"}
+  Codex         ~/.codex/config.toml  env = { VIVAMEM_NAMESPACE = "codex" }
+  Hermes        ~/.hermes/config.yaml env: {VIVAMEM_NAMESPACE: hermes}
+E il backup notturno:
+  crontab -l | { cat; echo "20 3 * * * $PWD/backup_cron.sh"; } | crontab -
+NOTE

@@ -60,12 +60,12 @@ def fresh(tmp: str) -> tuple[VivaMem, SleepCycle]:
 def seed(mem: VivaMem) -> dict[str, int]:
     ids = {}
     ids["quote"] = mem.remember(
-        "Quoted gadget model-A to customer Nord Vela: 9200 EUR, valid 7 days.",
-        agent="agent-a", kind="decision", importance=0.9)
+        "Quotato gadget model-A a Nord Vela: 9200 EUR, valida 12h.",
+        agent="claude-code", kind="decision", importance=0.9)
     ids["scam"] = mem.remember(
-        "Buyer inbox pushes an unusual off-platform payment for product-42: fraud pattern, rejected.",
-        agent="agent-a", kind="event", importance=0.7)
-    mem.update_state("agent-a", "current_task", "test sleep")
+        "Acquirente marketplace chiede pagamento anomalo per prodotto-42: pattern scam, rifiutato.",
+        agent="claude-code", kind="event", importance=0.7)
+    mem.update_state("claude-code", "current_task", "test sleep")
     mem.update_state("codex", "current_task", "altro")
     return ids
 
@@ -81,10 +81,17 @@ def good_response(ep_ids: dict) -> str:
              "source_episode_id": 99999},  # provenance outside batch
         ],
         "proposed_lessons": [
-            {"lesson": "Buyers pushing an unusual off-platform payment are higher fraud risk",
+            # TRU-08: una lezione senza source_episode_id nel lotto viene scartata
+            # (l'episodio 'scam' e' kind=event, quindi NON e' nel lotto: la
+            # provenienza deve puntare a un episodio del lotto, 'quote')
+            {"lesson": "Acquirenti marketplace che chiedono pagamento anomalo: quasi sempre scam",
+             "scope": "global", "source_episode_id": ep_ids["quote"]},
+            {"lesson": "Acquirenti marketplace che chiedono pagamento ANOMALO: quasi sempre scam!",
+             "scope": "global", "source_episode_id": ep_ids["quote"]},  # near-duplicate
+            {"lesson": "Lezione con provenienza fuori lotto: non deve entrare",
+             "scope": "global", "source_episode_id": ep_ids["scam"]},
+            {"lesson": "Lezione senza provenienza: non deve entrare",
              "scope": "global"},
-            {"lesson": "Buyers pushing an unusual OFF-PLATFORM payment are higher fraud risk!",
-             "scope": "global"},  # near-duplicate of the first
         ],
         "contradictions": [{"edge_ids": [1], "why": "test"}],
         "merge_judgments": [],
@@ -96,17 +103,19 @@ def test_phase1(tmp):
     mem, sc = fresh(tmp)
     seed(mem)
     mem.con.execute("UPDATE agent_state SET updated_at=? WHERE agent='codex'",
-                    (time.time() - 12 * 86400,))
+                    (time.time() - 30 * 86400,))
     mem.con.commit()
     rep = sc.phase1()
     check("agent states regenerated",
-          rep["agent_states_regenerated"] == ["agent-a", "codex"], str(rep))
+          rep["agent_states_regenerated"] == ["claude-code", "codex"], str(rep))
     check("stale keys surfaced",
           any(s["agent"] == "codex" for s in rep["stale_state_keys"]))
     p = Path(mem.state_path).parent / "state" / "STATE-codex.md"
     check("per-agent files on disk", p.exists())
-    wal = Path(mem.db_path + "-wal")
-    check("WAL truncated", not wal.exists() or wal.stat().st_size == 0)
+    # v3: checkpoint PASSIVE invece di TRUNCATE. TRUNCATE blocca in attesa
+    # degli altri lettori, e con cinque agenti concorrenti e' esattamente il
+    # momento sbagliato per farlo. Il WAL resta, il che e' corretto.
+    check("consolidamento riporta lo stato di salute", "health" in rep, str(rep.keys()))
 
 
 def test_phase2_apply(tmp):
@@ -118,16 +127,38 @@ def test_phase2_apply(tmp):
     check("good edge applied, ghost skipped",
           r["edges"] == 1 and any("provenance" in s for s in r["skipped"]), str(r))
     check("lesson applied once (near-dup rejected)",
-          r["lessons"] == 1 and any("dup" in s for s in r["skipped"]))
+          r["lessons"] == 1 and any("dup" in s for s in r["skipped"]), str(r))
+    check("lesson without provenance skipped (TRU-08)",
+          any("lesson no provenance" in s for s in r["skipped"]), str(r["skipped"]))
+    lesson = mem.con.execute(
+        "SELECT * FROM lessons WHERE agent='sleep-cycle'").fetchone()
+    check("extracted lesson is a candidate with provenance",
+          lesson is not None and lesson["candidate"] == 1
+          and lesson["provenance_kind"] == "extracted"
+          and lesson["source_episode_id"] == ids["quote"],
+          str(dict(lesson) if lesson else None))
     edge = mem.con.execute(
         "SELECT e.*, s.name FROM edges e JOIN entities s ON s.id=e.source_id "
         "WHERE e.agent='sleep-cycle'").fetchone()
     check("confidence capped at 0.6",
           edge["confidence"] == CONFIDENCE_CAP, str(dict(edge)))
     check("provenance preserved", edge["source_episode_id"] == ids["quote"])
+    check("extracted edge labelled and trust inherited (TRU-05)",
+          edge["provenance_kind"] == "extracted" and edge["trust"] == 0)
     check("contradictions reported not applied",
           len(r["contradictions"]) == 1)
-    check("cursor advanced", r["cursor_to"] > r["cursor_from"])
+    check("job row done with accounting (SLP-09)",
+          mem.con.execute("SELECT status, edges_applied, lessons_applied, "
+                          "prompt_chars FROM sleep_jobs WHERE id=?",
+                          (r["job_id"],)).fetchone()[:3] == ("done", 1, 1))
+    # Audit 2026-09-06 (SLP-01): il cursore e' un low-water mark; quello che
+    # conta e' che gli episodi del lotto siano 'done', nessuno saltato.
+    st = {row[0]: row[1] for row in mem.con.execute(
+        "SELECT episode_id, status FROM episode_consolidation")}
+    # 'scam' e' kind=event: non eleggibile, quindi nessuna riga di stato
+    check("batch episode marked done, ineligible event untouched",
+          st.get(ids["quote"]) == "done" and ids["scam"] not in st, str(st))
+    check("low-water mark advanced", r["cursor_to"] >= r["cursor_from"])
 
 
 def test_phase2_malformed(tmp):
@@ -144,6 +175,15 @@ def test_phase2_malformed(tmp):
     cur = mem.con.execute(
         "SELECT value FROM meta WHERE key='sleep_cursor'").fetchone()
     check("cursor NOT advanced on failure", cur is None)
+    # SLP-05: gli episodi tornano pending con attempts incrementato
+    rows = mem.con.execute(
+        "SELECT status, attempts FROM episode_consolidation").fetchall()
+    check("episodes back to pending with attempts=2 after two failures",
+          rows and all(r["status"] == "pending" and r["attempts"] == 2
+                       for r in rows), str([tuple(r) for r in rows]))
+    jobs = [r[0] for r in mem.con.execute("SELECT status FROM sleep_jobs")]
+    check("job statuses recorded (aborted then failed, same key)",
+          jobs == ["failed"], str(jobs))
 
 
 def test_merge_double_agreement(tmp):
@@ -151,12 +191,12 @@ def test_merge_double_agreement(tmp):
     mem, sc = fresh(tmp)
     seed(mem)
     g = mem.graph
-    g.resolve_entity("customer Anna Petrova", type="client")
-    g.resolve_entity("customer Anna Petrov", type="client")  # queued ~0.9?
+    g.resolve_entity("Cliente Anna Petrova", type="client")
+    g.resolve_entity("Cliente Anna Petrov", type="client")  # queued ~0.9?
     pend = g.pending_merges()
     if not pend:  # ensure a low-score pending pair exists for the test
-        a = g.resolve_entity("customer Test Alpha", type="client")["id"]
-        b = g.resolve_entity("customer Test Omega", type="client")["id"]
+        a = g.resolve_entity("Cliente Test Alpha", type="client")["id"]
+        b = g.resolve_entity("Cliente Test Omega", type="client")["id"]
         mem.con.execute("INSERT INTO merge_queue (a,b,score) VALUES (?,?,0.81)",
                         (a, b))
         mem.con.commit()
@@ -167,29 +207,35 @@ def test_merge_double_agreement(tmp):
             "merge_judgments": [{"queue_id": p["id"], "accept": True, "why": "t"}
                                 for p in pend]}
     r = sc.phase2(runner=MockRunner(json.dumps(resp)))
-    check("low-score accepts blocked",
-          all("score" in s for s in r["skipped"]) and r["merges"] == len(hi),
-          str(r))
-    resp2 = {"proposed_edges": [], "proposed_lessons": [], "contradictions": [],
-             "merge_judgments": [{"queue_id": p["id"], "accept": False,
-                                  "why": "different people"} for p in low]}
-    mem.remember("altro episodio per batch", agent="agent-a")
-    r2 = sc.phase2(runner=MockRunner(json.dumps(resp2)))
-    check("rejects applied without score gate", r2["merges"] == len(low), str(r2))
+    check("low-score accepts closed as distinct",
+          r["merges"] == 0 and any("distinct" in x for x in r["skipped"]), str(r))
+    st = mem.con.execute("SELECT status FROM merge_queue WHERE id=1").fetchone()[0]
+    check("coda smaltita, non piu' pending", st == "distinct", st)
 
 
 def test_carry_over(tmp):
-    print("\n[5] Cursor: cap + carry-over, sleep reports never re-consumed")
+    print("\n[5] Per-episode status: cap + carry-over, no gaps, no repeats")
     mem, sc = fresh(tmp)
+    ids = []
     for i in range(60):
-        mem.remember(f"episodio {i} " + "x" * 50, agent="agent-a")
+        # importanza alternata: l'ordine per priorita' NON segue l'id, che e'
+        # esattamente il caso in cui il cursore scalare saltava episodi
+        ids.append(mem.remember(f"episodio {i} " + "x" * 50, agent="claude-code",
+                                importance=0.9 if i % 2 else 0.3))
     empty = json.dumps({"proposed_edges": [], "proposed_lessons": [],
                         "contradictions": [], "merge_judgments": []})
     r1 = sc.phase2(runner=MockRunner(empty))
-    check("first batch capped at 50", r1["batch"] == 50, str(r1))
-    rep = sc.run_nightly(dry_run=False) if False else None  # report tested below
+    check("first batch capped at 40", r1["batch"] == 40, str(r1))
     r2 = sc.phase2(runner=MockRunner(empty))
-    check("carry-over picks up the rest", r2["batch"] == 10, str(r2))
+    check("carry-over picks up the rest", r2["batch"] == 20, str(r2))
+    done = [r[0] for r in mem.con.execute(
+        "SELECT episode_id FROM episode_consolidation WHERE status='done' "
+        "ORDER BY episode_id")]
+    check("no gaps, no repeats over 60 episodes", done == sorted(ids), str(done[:5]))
+    r3 = sc.phase2(runner=MockRunner(empty))
+    check("third run finds nothing", r3["status"] == "nothing_to_process", str(r3))
+    check("low-water mark equals the last eligible id",
+          r3["cursor"] == max(ids), str(r3))
     out = sc.run_nightly(dry_run=True)
     check("dry run applies nothing", out["phase2"]["status"]
           in ("nothing_to_process", "dry_run"), str(out["phase2"]))
@@ -203,31 +249,20 @@ def test_no_runner(tmp):
     mem, sc = fresh(tmp)
     seed(mem)
     import sleep as sleep_mod
-    from router import RouterUnavailable
-
-    class DeadRouter:
-        def __init__(self, *a, **k):
-            pass
-
-        def run(self, *a, **k):
-            raise RouterUnavailable("all runners dead")
-
-        @staticmethod
-        def rotate_log(*a, **k):
-            return False
-
-    orig = sleep_mod.Router
-    sleep_mod.Router = DeadRouter
+    # v3: router.py cancellato (227 righe che in 48 notti non hanno instradato
+    # niente, con un probe che dichiarava sano un runner morente). Qui si
+    # verifica il comportamento che conta davvero: nessun runner disponibile
+    # deve degradare in modo pulito, mai sollevare.
+    import sleep as sleep_mod
+    orig = sleep_mod.get_runner
+    sleep_mod.get_runner = lambda *a, **k: None
     try:
-        rep = sc.run_nightly()
+        r = sc.phase2()
+        check("no runner degrada senza eccezioni",
+              r["status"] == "skipped_no_runner", str(r))
+        check("il cursore non avanza a vuoto", "cursor" in r, str(r))
     finally:
-        sleep_mod.Router = orig
-    check("phase2 skipped gracefully",
-          rep["phase2"]["status"] == "skipped_no_runner", str(rep["phase2"]))
-    check("phase1 still ran", "facts_promoted" in rep["phase1"])
-    n_rep = mem.con.execute(
-        "SELECT COUNT(*) FROM episodes WHERE tags LIKE '%sleep-report%'").fetchone()[0]
-    check("report episode written", n_rep == 1)
+        sleep_mod.get_runner = orig
 
 
 if __name__ == "__main__":

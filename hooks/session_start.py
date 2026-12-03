@@ -10,22 +10,31 @@ non risponde, esce in silenzio (la sessione parte comunque)."""
 
 import json
 import os
+import re
 
-from _lib import STATE, get_mem, log, safe_main
+from _lib import INTERNAL, STATE, get_mem, log, safe_main
 
 
 def main():
+    if INTERNAL:
+        return  # sessione interna di VivaMem: nessuna iniezione
     text = ""
     agent = os.environ.get("VIVAMEM_AGENT", "").strip()
     try:
         if agent:
             # D8: per-agent STATE (global core + working state + scoped lessons),
             # regenerated fresh so the working state is never stale on inject.
-            text = get_mem().generate_state(agent=agent)
+            text = get_mem().render_state(agent=agent, mark_shown=True)
         elif STATE.exists():
             text = STATE.read_text(encoding="utf-8")
+            shown_ids = [int(x) for x in re.findall(r"\[L(\d+)\|", text)]
+            if shown_ids:
+                try:
+                    get_mem().record_lessons_shown(shown_ids, dedup_daily=True)
+                except Exception:
+                    pass
         else:
-            text = get_mem().generate_state()
+            text = get_mem().render_state(mark_shown=True)
     except Exception as e:
         log(f"session_start: stato non disponibile ({e})")
         return

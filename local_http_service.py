@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Authenticated per-user HTTP entrypoint; uses VivaMem's native MCP app."""
+
+from __future__ import annotations
+
+import logging
+import os
+import pwd
+import secrets
+
+# launchd executes the named interpreter directly so Background Items identifies
+# this project component. -E ignores inherited Python configuration; replace the
+# remaining environment before importing the MCP/runtime application packages.
+if __name__ == "__main__":
+    account = pwd.getpwuid(os.getuid())
+    os.environ.clear()
+    os.environ.update({
+        "HOME": account.pw_dir,
+        "USER": account.pw_name,
+        "LOGNAME": account.pw_name,
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8",
+        "VIVAMEM_NAMESPACE": "codex",
+    })
+
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.responses import PlainTextResponse
+import uvicorn
+
+from local_http_headers import read_local_token
+
+
+HOST = "127.0.0.1"
+PORT = 8765
+
+
+class LocalBearerAuth:
+    def __init__(self, app, token: str):
+        self.app = app
+        self.token = token.encode("ascii")
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers", []))
+            raw = headers.get(b"authorization", b"")
+            scheme, _, supplied = raw.partition(b" ")
+            if scheme.lower() != b"bearer" or not secrets.compare_digest(supplied, self.token):
+                response = PlainTextResponse(
+                    "Authentication required", status_code=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="vivamem-local"'},
+                )
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def main() -> None:
+    for _name in ("mcp", "mcp.server", "httpx"):
+        logging.getLogger(_name).setLevel(logging.WARNING)
+    token = read_local_token()
+    # The Codex profile keeps its existing attribution. Hermes remains on its
+    # own stdio configuration and is not redirected to this service.
+    os.environ.setdefault("VIVAMEM_NAMESPACE", "codex")
+    from server import mcp
+
+    mcp.settings.host = HOST
+    mcp.settings.port = PORT
+    mcp.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[f"{HOST}:{PORT}", f"localhost:{PORT}"],
+        allowed_origins=[f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"],
+    )
+    app = mcp.streamable_http_app()
+    app.add_middleware(LocalBearerAuth, token=token)
+    uvicorn.run(app, host=HOST, port=PORT, access_log=False,
+                proxy_headers=False, log_level="warning")
+
+
+if __name__ == "__main__":
+    main()
