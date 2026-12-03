@@ -53,7 +53,7 @@ fi
 # di tornare indietro da uno schema sbagliato. Questa retention riguarda solo
 # le copie: il database vivo non viene toccato.
 find "$DEST" \( -name 'memory-2*.db' -o -name 'memory-2*.db.zst' -o -name 'bulk_archive-2*.db' -o -name 'bulk_archive-2*.db.zst' \) \
-     -type f -mtime +$KEEP_DAYS ! -name '*pre-migration*' ! -name '*pre-v3*' -delete 2>/dev/null || true
+     -type f -mtime +$KEEP_DAYS ! -name '*pre-migration*' ! -name '*pre-v3*' ! -name '*pre-arch*' -delete 2>/dev/null || true
 
 BULK_DB="${VIVAMEM_BULK_DB:-$(dirname "$DB")/bulk_archive.db}"
 if [ -f "$BULK_DB" ]; then

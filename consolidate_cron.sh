@@ -13,3 +13,5 @@ fi
 ts="$(date '+%Y-%m-%d %H:%M:%S')"
 out="$(cd "$BASE" && ./.venv/bin/python sleep.py --nightly 2>&1)"
 echo "[$ts] $out" >> "$LOG"
+arch="$(cd "$BASE" && ./.venv/bin/python sleep.py --archive-bulk 7 2>&1)"
+echo "[$ts] archive-bulk: $arch" >> "$LOG"
