@@ -755,27 +755,48 @@ os.environ.pop("VIVAMEM_EMBED_SOCKET", None)
 off_ok, _ = embed.encode_allowed()
 
 os.environ["VIVAMEM_EMBED_SOCKET"] = sock
-m = VivaMem(db, st)
-e1 = m.remember("router gateway configuration port forwarding", agent="claude-code", kind="decision")
-m.remember("unrelated bakery recipe croissant butter", agent="claude-code", kind="note")
+on_ok, _ = embed.encode_allowed()
+cache = embed.model_cache_info()
+vecs = embed.encode(["router gateway configuration", "unrelated bakery recipe"])
 st_info = embed.status()
-idx_rep = embed.index_missing(m)
-res = m.recall("router gateway port", k=3, log=True, caller="t", with_context=False)
-br = json.loads(m.con.execute("SELECT branches FROM recall_log ORDER BY id DESC LIMIT 1").fetchone()[0])
-rd = embed.readiness(m)
+np_before_vec = "numpy" in sys.modules
+has_vec = embed.storage_backend() == "sqlite-vec"
+
+indexed = sem_hits = top_id = e1 = ready = active = None
+if has_vec:
+    m = VivaMem(db, st)
+    e1 = m.remember("router gateway configuration port forwarding", agent="claude-code", kind="decision")
+    m.remember("unrelated bakery recipe croissant butter", agent="claude-code", kind="note")
+    idx_rep = embed.index_missing(m)
+    res = m.recall("router gateway port", k=3, log=True, caller="t", with_context=False)
+    br = json.loads(m.con.execute("SELECT branches FROM recall_log ORDER BY id DESC LIMIT 1").fetchone()[0])
+    rd = embed.readiness(m)
+    indexed = idx_rep.get("indexed_episodes")
+    sem_hits = br.get("semantic", 0)
+    top_id = res[0].id if res else None
+    ready = rd.get("ready")
+    active = rd.get("active")
+    m.close()
+
 print(json.dumps({
     "off_ok": off_ok,
+    "on_ok": on_ok,
+    "cache_ok": bool(cache.get("cached")) and cache.get("backend") == "rust-daemon",
+    "vec_n": len(vecs),
+    "vec_dim": len(vecs[0]) if vecs else 0,
+    "has_vec": has_vec,
+    "status_avail": st_info.get("available"),
     "backend": st_info.get("backend"),
-    "indexed": idx_rep.get("indexed_episodes"),
-    "sem_hits": br.get("semantic", 0),
-    "top_id": res[0].id if res else None,
+    "indexed": indexed,
+    "sem_hits": sem_hits,
+    "top_id": top_id,
     "e1": e1,
-    "ready": rd.get("ready"),
-    "active": rd.get("active"),
+    "ready": ready,
+    "active": active,
     "model_loaded": embed.model_loaded(),
     "m2v_imported": "model2vec" in sys.modules,
+    "np_imported": np_before_vec,
 }))
-m.close()
 """
         env = {**os.environ, "TEST_DB": os.path.join(tmp, "sock.db"),
                "TEST_ST": os.path.join(tmp, "sock.md"), "TEST_SOCK": sock_path}
@@ -783,12 +804,22 @@ m.close()
         env.pop("VIVAMEM_EMBED_ENCODE", None)
         r = subprocess.run([py, "-c", snippet], env=env, capture_output=True, text=True, timeout=60, cwd=str(root))
         d = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
-        check("GATE 2 off by default, daemon socket enables semantic branch without model2vec in Python",
-              r.returncode == 0 and d.get("off_ok") is False and d.get("backend") == "rust-daemon"
-              and d.get("indexed") == 2 and d.get("sem_hits", 0) >= 1 and d.get("top_id") == d.get("e1")
-              and d.get("ready") is True and d.get("active") is True
-              and d.get("model_loaded") is False and d.get("m2v_imported") is False,
-              f"rc={r.returncode} d={d} err={r.stderr[-300:]}")
+        base_ok = (
+            r.returncode == 0 and d.get("off_ok") is False and d.get("on_ok") is True
+            and d.get("cache_ok") is True and d.get("vec_n") == 2 and d.get("vec_dim") == dim
+            and d.get("model_loaded") is False and d.get("m2v_imported") is False
+            and d.get("np_imported") is False
+        )
+        check("GATE 2 off by default, daemon socket encodes without model2vec/numpy in Python",
+              base_ok, f"rc={r.returncode} d={d} err={r.stderr[-300:]}")
+        if d.get("has_vec"):
+            check("daemon socket enables full sqlite-vec semantic branch",
+                  d.get("backend") == "rust-daemon" and d.get("indexed") == 2
+                  and d.get("sem_hits", 0) >= 1 and d.get("top_id") == d.get("e1")
+                  and d.get("ready") is True and d.get("active") is True, str(d))
+        else:
+            check("status() cleanly reports missing optional sqlite-vec without crashing",
+                  d.get("status_avail") is False, str(d))
         check("mock daemon handled health + encode", "health" in reqs and "encode" in reqs, str(reqs))
     finally:
         stop_ev.set()
