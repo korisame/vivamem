@@ -15,11 +15,14 @@ import time
 from pathlib import Path
 
 _COOLDOWN_S = 1200
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_HOME = _REPO_ROOT if (_REPO_ROOT / "core.py").exists() else (Path.home() / "vivamem")
+VIVAMEM_DIR = Path(os.environ.get("VIVAMEM_HOME", str(_DEFAULT_HOME)))
 
 
 def log(msg):
     try:
-        log_path = Path(os.environ.get("VIVAMEM_HOME", str(Path.home() / "vivamem"))) / "hooks.log"
+        log_path = Path(os.environ.get("VIVAMEM_HOOKS_LOG", str(VIVAMEM_DIR / "hooks.log")))
         with open(log_path, "a") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} hermes_pre_llm_call: {msg}\n")
     except Exception:
@@ -62,7 +65,6 @@ try:
 except Exception:
     data = {}
 
-VIVAMEM_DIR = Path(os.environ.get("VIVAMEM_HOME", str(Path.home() / "vivamem")))
 AGENT = os.environ.get("VIVAMEM_AGENT", "hermes").strip() or "hermes"
 sid = str(data.get("extra", {}).get("session_id") or data.get("session_id") or "default")
 is_first_turn = data.get("extra", {}).get("is_first_turn") or data.get("is_first_turn", False)
