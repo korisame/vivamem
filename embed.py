@@ -95,6 +95,7 @@ import base64
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import socket
 import struct
@@ -227,6 +228,66 @@ def _daemon_encode(sock_path: str, texts: list[str], dim: int = DIM) -> list[tup
     except Exception:
         _DAEMON_HEALTH_CACHE.pop(sock_path, None)
         raise
+
+
+def score_bulk_socket(texts: list[str]) -> tuple[list[float], list[list[str]]] | None:
+    """Punteggio di densita' informativa per dump raw tramite vivamem-embed;
+    restituisce None se il socket non e' disponibile (fallback Python)."""
+    if FAKE or not texts:
+        return ([], []) if not texts else None
+    sock = _socket_path()
+    if not sock or not Path(sock).exists():
+        return None
+    all_scores: list[float] = []
+    all_signals: list[list[str]] = []
+    try:
+        for i in range(0, len(texts), 256):
+            batch = [t[:MAX_CHARS] for t in texts[i:i + 256]]
+            resp = _daemon_request(
+                sock, {"op": "score_bulk", "texts": batch}, timeout=15.0)
+            all_scores.extend(float(s) for s in resp["scores"])
+            all_signals.extend(list(sig) for sig in resp["signals"])
+        return all_scores, all_signals
+    except Exception:
+        return None
+
+
+def cluster_similar_socket(texts: list[str], threshold: float = 0.84,
+                           dim: int = DIM) -> dict | None:
+    """Clustering per similarita' coseno via vivamem-embed; None se assente."""
+    if FAKE or not texts or len(texts) > 2000:
+        return {"ok": True, "n": len(texts), "pairs": [], "clusters": []} if len(texts) < 2 and not FAKE else None
+    sock = _socket_path()
+    if not sock or not Path(sock).exists():
+        return None
+    try:
+        resp = _daemon_request(
+            sock,
+            {"op": "cluster_similar", "texts": [t[:MAX_CHARS] for t in texts],
+             "threshold": float(threshold), "max_length": 512, "dim": int(dim)},
+            timeout=30.0)
+        return resp
+    except Exception:
+        return None
+
+
+def rerank_socket(query: str, docs: list[str], dim: int = DIM) -> list[float] | None:
+    """Reranking ibrido (semantica + coverage + frase) via vivamem-embed; None se assente."""
+    if FAKE or not docs or len(docs) > 200:
+        return [] if not docs and not FAKE else None
+    sock = _socket_path()
+    if not sock or not Path(sock).exists():
+        return None
+    try:
+        resp = _daemon_request(
+            sock,
+            {"op": "rerank", "query": (query or "")[:MAX_CHARS],
+             "docs": [d[:MAX_CHARS] for d in docs],
+             "max_length": 512, "dim": int(dim)},
+            timeout=15.0)
+        return [float(s) for s in resp["scores"]]
+    except Exception:
+        return None
 
 
 # --------------------------------------------------------------- installed
@@ -649,10 +710,14 @@ def _knn(con, qv, k: int) -> list[tuple[int, float]]:
     return scored[:k]
 
 
-def search(mem, query: str, limit: int = 100) -> list:
+def search(mem, query: str, limit: int = 100, *,
+           eligible_ids: set[int] | None = None) -> list:
     """KNN sui chunk, collasso per episodio alla distanza minima, al massimo
     `limit` episodi (SEM-03). Le righe hanno la stessa forma degli altri rami
     (tier compreso) e NON applicano filtri: l'eleggibilita' la decide core.
+    Se `eligible_ids` e' fornito, sovra-campiona il KNN e in caso di poche
+    corrispondenze valuta esattamente i chunk eleggibili (fino a 300 episodi)
+    senza perdere risultati dietro filtri stretti (es. since_days).
     In caso di errore: [] + contatori aggiornati (SEM-04), mai un'eccezione
     verso il recall. Senza opt-in (GATE 2): [] e last_skip, nessun errore,
     nessun modello caricato."""
@@ -665,31 +730,76 @@ def search(mem, query: str, limit: int = 100) -> list:
         return []
     if not enable(mem.con):
         return []
+    if eligible_ids is not None and not eligible_ids:
+        _LAST_DISTANCES = {}
+        return []
     try:
         qv = encode([query])[0]
-        hits = _knn(mem.con, qv, max(1, limit) * 3)
-        if not hits:
-            _LAST_DISTANCES = {}
-            return []
-        cph = ",".join("?" * len(hits))
-        meta = {r[0]: r[1] for r in mem.con.execute(
-            f"SELECT chunk_id, episode_id FROM {META_TABLE} "
-            f"WHERE chunk_id IN ({cph})", [h[0] for h in hits])}
+        backend = storage_backend()
+        total_chunks = 0
+        if eligible_ids is not None:
+            total_chunks = int(mem.con.execute(
+                f"SELECT COUNT(*) FROM {META_TABLE}").fetchone()[0])
+            k_chunks = (min(total_chunks, max(limit * 8, 600))
+                        if total_chunks > 0 else max(1, limit) * 3)
+        else:
+            k_chunks = max(1, limit) * 3
+        hits = _knn(mem.con, qv, k_chunks) if k_chunks > 0 else []
         best: dict[int, float] = {}
         order: list[int] = []
-        for cid, dist in hits:
-            eid = meta.get(cid)
-            if eid is None:
-                continue
-            if eid not in best:
-                best[eid] = dist
-                order.append(eid)
-            elif dist < best[eid]:
-                best[eid] = dist
-        order = sorted(order, key=lambda e: (best[e], e))[:limit]
+        if hits:
+            cph = ",".join("?" * len(hits))
+            meta = {r[0]: r[1] for r in mem.con.execute(
+                f"SELECT chunk_id, episode_id FROM {META_TABLE} "
+                f"WHERE chunk_id IN ({cph})", [h[0] for h in hits])}
+            for cid, dist in hits:
+                eid = meta.get(cid)
+                if eid is None:
+                    continue
+                if eligible_ids is not None and eid not in eligible_ids:
+                    continue
+                if eid not in best:
+                    best[eid] = dist
+                    order.append(eid)
+                elif dist < best[eid]:
+                    best[eid] = dist
+
+        if (eligible_ids is not None and len(best) < limit
+                and len(eligible_ids) <= 300
+                and (k_chunks < total_chunks or not hits)):
+            ep_list = sorted(eligible_ids)
+            eph = ",".join("?" * len(ep_list))
+            chunk_rows = mem.con.execute(
+                f"SELECT chunk_id, episode_id FROM {META_TABLE} "
+                f"WHERE episode_id IN ({eph})", ep_list).fetchall()
+            chunk_to_ep = {int(r[0]): int(r[1]) for r in chunk_rows}
+            cids = list(chunk_to_ep.keys())
+            use_l2 = (backend == "sqlite-vec")
+            for i in range(0, len(cids), 500):
+                batch_cids = cids[i:i + 500]
+                bph = ",".join("?" * len(batch_cids))
+                vrows = mem.con.execute(
+                    f"SELECT chunk_id, embedding FROM {VEC_TABLE} "
+                    f"WHERE chunk_id IN ({bph})", batch_cids).fetchall()
+                for cid, blob in vrows:
+                    eid = chunk_to_ep.get(int(cid))
+                    if eid is None:
+                        continue
+                    v = _unpack(blob)
+                    if use_l2:
+                        dist = math.sqrt(sum((a - b) * (a - b) for a, b in zip(qv, v)))
+                    else:
+                        dist = 1.0 - sum(a * b for a, b in zip(qv, v))
+                    if eid not in best:
+                        best[eid] = dist
+                        order.append(eid)
+                    elif dist < best[eid]:
+                        best[eid] = dist
+
         if not order:
             _LAST_DISTANCES = {}
             return []
+        order = sorted(order, key=lambda e: (best[e], e))[:limit]
         ph = ",".join("?" * len(order))
         got = {r["id"]: r for r in mem.con.execute(
             f"SELECT id, ts, agent, kind, content, tags, importance, header, "

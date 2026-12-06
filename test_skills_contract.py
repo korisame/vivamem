@@ -138,10 +138,12 @@ def test_annotations(tools):
                "memory_get_lessons", "memory_promote_lesson", "memory_lesson_used",
                "memory_retire_lesson", "update_state", "memory_task_checkpoint",
                "memory_task_complete", "memory_resolve_merge", "memory_revoke_alias",
-               "memory_consolidate"}
+               "memory_consolidate", "memory_close_loop",
+               "memory_resolve_lesson_merge"}
     readers = {"memory_get_episode", "memory_episode_timeline", "memory_get_episodes",
                "memory_get_facts", "memory_get_state", "graph_query", "memory_timeline",
-               "memory_health", "memory_stats", "compile_context"}
+               "memory_health", "memory_stats", "compile_context",
+               "memory_entity_brief", "memory_radar"}
     for t in sorted(writers):
         check(f"{t}: readOnlyHint=False", tools.get(t, {}).get("readonly") is False,
               str(tools.get(t, {}).get("readonly")))

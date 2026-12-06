@@ -43,6 +43,7 @@ CLI:
 
 from __future__ import annotations
 
+import datetime
 import difflib
 import hashlib
 import json
@@ -66,7 +67,7 @@ SLEEP_AGENT = "sleep-cycle"
 
 # SLP-13: la versione del prompt entra nella chiave del lotto, cosi' un cambio
 # di prompt non collide mai con un job vecchio.
-PROMPT_VERSION = "2026-12-03.1"
+PROMPT_VERSION = "2026-12-06.1"
 MAX_ATTEMPTS = 3          # SLP-06: al terzo fallimento l'episodio va in quarantena
 STALE_CLAIM_S = 2 * 3600  # un claim piu' vecchio di 2 ore si considera morto
 RAW_RESPONSE_CAP = 64_000
@@ -81,7 +82,7 @@ JSON object, no markdown fences, no commentary, exactly this shape:
 
 {{"proposed_edges": [{{"source": "entity name", "relation": "ALL_CAPS",
   "value": "literal value or null", "target": "entity name or null",
-  "confidence": 0.0, "source_episode_id": 0}}],
+  "valid_until": "YYYY-MM-DD or null", "confidence": 0.0, "source_episode_id": 0}}],
  "proposed_lessons": [{{"lesson": "reusable heuristic", "scope": "global",
   "source_episode_id": 0}}],
  "contradictions": [{{"edge_ids": [0], "why": "short reason"}}],
@@ -93,6 +94,10 @@ Rules:
 - "relation" MUST be one of the ALLOWED SLOTS listed below. Do not invent new
   relation names: a relation outside the list cannot supersede a previous value
   and the fact becomes dead weight.
+- Populate "target" with the counterpart entity name (with "value": null) for
+  entity-to-entity relationships (RELATION, OWNER, ROLE, ROUTING).
+- Populate optional "valid_until" ("YYYY-MM-DD") only when a fact carries an
+  explicit deadline or expiration date.
 - "value" MUST be concise (target <= 120 characters, hard limit 160 characters) and
   hold ONE atomic datum. Put the long explanation in the episode, not here.
 - source_episode_id MUST be the id of the episode the fact or lesson comes
@@ -156,13 +161,6 @@ class SleepCycle:
         m = self.mem
         rep = m.consolidate()
         pruned_expired = m.prune_expired_state(grace_days=30.0)
-        agents = [r["agent"] for r in m.con.execute(
-            "SELECT DISTINCT agent FROM agent_state ORDER BY agent")]
-        for a in agents:
-            m.generate_state(agent=a)
-        m.con.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        m.con.execute("ANALYZE")
-        m.con.execute("PRAGMA optimize")
         # Indicizzazione semantica: di notte, a lotti, mai nel percorso di
         # scrittura interattivo. Se il ramo e' spento, e' un no-op dichiarato.
         # GATE 2: carica il modello SOLO se questo processo ha l'opt-in
@@ -174,6 +172,30 @@ class SleepCycle:
             emb = _embed.index_missing(m, limit=2000)
         except Exception as e:
             emb = {"status": "error", "reason": str(e)}
+        try:
+            import radar as _radar
+            rad_rep = _radar.scan_open_loops(m)
+        except Exception as e:
+            rad_rep = {"status": "error", "reason": str(e)}
+        try:
+            import briefs as _briefs
+            br_rep = _briefs.refresh_briefs(m, limit=60)
+        except Exception as e:
+            br_rep = {"status": "error", "reason": str(e)}
+        try:
+            import lessons_evo as _le
+            le_rep = _le.evolve_lessons(m)
+        except Exception as e:
+            le_rep = {"status": "error", "reason": str(e)}
+        if rad_rep.get("inserted") or rad_rep.get("auto_closed"):
+            m.generate_state()
+        agents = [r["agent"] for r in m.con.execute(
+            "SELECT DISTINCT agent FROM agent_state ORDER BY agent")]
+        for a in agents:
+            m.generate_state(agent=a)
+        m.con.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        m.con.execute("ANALYZE")
+        m.con.execute("PRAGMA optimize")
         health = m.health(brief=True)
         # Il report notturno riportava per intero il valore di ogni chiave di
         # working state stantia: gli stessi 3-4 KB riscritti ogni notte da
@@ -189,6 +211,9 @@ class SleepCycle:
                     "expired_state_keys_pruned": pruned_expired,
                     "stale_state_keys": stale,
                     "embeddings": emb,
+                    "radar": rad_rep,
+                    "briefs": br_rep,
+                    "lessons_evo": le_rep,
                     "health": health})
         if health["consolidation_lag"] > 300:
             m.remember(
@@ -452,12 +477,25 @@ class SleepCycle:
                            if e.get("value") is not None else None)
                 val = (_condense_extracted_value(raw_val)
                        if raw_val is not None else None)
+                vu_ts = None
+                raw_vu = e.get("valid_until")
+                if isinstance(raw_vu, (int, float)) and float(raw_vu) > 0:
+                    vu_ts = float(raw_vu)
+                elif isinstance(raw_vu, str) and raw_vu.strip() and raw_vu.strip().lower() != "null":
+                    m_dt = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw_vu.strip())
+                    if m_dt:
+                        try:
+                            vu_ts = datetime.datetime(
+                                int(m_dt.group(1)), int(m_dt.group(2)), int(m_dt.group(3)),
+                                18, 0, 0).timestamp()
+                        except ValueError:
+                            vu_ts = None
                 # TRU-05: provenance 'extracted'; la fiducia la decide l'episodio
                 r = g.assert_edge(
                     source=src, relation=rel,
                     target=(str(e["target"]).strip()
                             if e.get("target") else None),
-                    value=val,
+                    value=val, valid_until=vu_ts,
                     confidence=conf, agent=SLEEP_AGENT, source_episode_id=int(sid),
                     provenance_kind="extracted")
                 status = r.get("status", "")
@@ -708,6 +746,23 @@ if __name__ == "__main__":
                 if idx + 1 < len(sys.argv) and not sys.argv[idx + 1].startswith("-")
                 else 7.0)
         out = sc.mem.archive_bulk(older_than_days=days, vacuum=True)
+    elif "--distill-bulk" in sys.argv:
+        import distill as _distill
+        days = (float(sys.argv[sys.argv.index("--days") + 1])
+                if "--days" in sys.argv else 14.0)
+        out = _distill.distill_bulk(
+            sc.mem, days=days,
+            score_only=("--score-only" in sys.argv),
+            dry_run=("--dry-run" in sys.argv))
+    elif "--refresh-briefs" in sys.argv:
+        import briefs as _briefs
+        out = _briefs.refresh_briefs(sc.mem)
+    elif "--evolve-lessons" in sys.argv:
+        import lessons_evo as _le
+        out = _le.evolve_lessons(sc.mem)
+    elif "--scan-radar" in sys.argv:
+        import radar as _radar
+        out = _radar.scan_open_loops(sc.mem)
     else:  # --nightly
         out = sc.run_nightly()
     print(json.dumps(out, ensure_ascii=False, indent=1, default=str))

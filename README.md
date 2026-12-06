@@ -135,7 +135,7 @@ cd ~/vivamem
 ./run_tests.sh          # ogni suite, exit code aggregato (VIVAMEM_CI=1 in CI)
 ```
 
-Suites: `test_v3`, `test_vivamem`, `test_compiler`, `test_graph`,
+Suites: `test_v3`, `test_v4`, `test_vivamem`, `test_compiler`, `test_graph`,
 `test_state`, `test_sleep`, `test_namespace`, `test_audit_20260906`,
 `test_runner_contract`, `test_skills_contract`,
 `test_adversarial_review_20260906` (the independent reviewer's suite,

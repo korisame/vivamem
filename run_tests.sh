@@ -17,7 +17,7 @@ export VIVAMEM_NAMESPACE="${VIVAMEM_NAMESPACE:-claude-code}"
 # HF offline: i test non devono mai scaricare modelli.
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 
-SUITES="test_v3 test_vivamem test_compiler test_graph test_state test_sleep test_namespace test_audit_20260906 test_runner_contract test_skills_contract test_adversarial_review_20260906"
+SUITES="test_v3 test_v4 test_vivamem test_compiler test_graph test_state test_sleep test_namespace test_audit_20260906 test_runner_contract test_skills_contract test_adversarial_review_20260906"
 rc=0
 for t in $SUITES; do
   printf "%-34s " "$t"

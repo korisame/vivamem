@@ -39,7 +39,7 @@ NAMESPACE = os.environ.get("VIVAMEM_NAMESPACE", "").strip()
 # sconosciuto in scrittura produce un `warning` nella risposta e un contatore
 # in memory_health(); con VIVAMEM_STRICT_AGENTS=1 viene rifiutato. Le etichette
 # restano ATTRIBUZIONE, non controllo di accesso (C11).
-KNOWN_AGENTS = {"claude-code", "codex", "hermes", "openclaw", "cowork", "n8n", "sleep-cycle", "antigravity"}
+KNOWN_AGENTS = {"claude-code", "codex", "hermes", "openclaw", "cowork", "n8n", "sleep-cycle", "antigravity", "studio"}
 STRICT_AGENTS = os.environ.get("VIVAMEM_STRICT_AGENTS", "").strip() == "1"
 
 
@@ -199,6 +199,8 @@ def memory_recall(
     except Exception as e:
         return _err(e)
     rel_lessons: list[dict] = []
+    rel_facts: list[dict] = []
+    rel_briefs: list[dict] = []
     if tier_eff == "curated":
         lesson_agent = (agent or "").strip() or (
             caller_ns if caller_ns and caller_ns != "unknown" else None)
@@ -210,6 +212,22 @@ def memory_recall(
             ]
         except Exception:
             rel_lessons = []
+        try:
+            rel_facts = mem.recall_facts(query, limit=4)
+        except Exception:
+            rel_facts = []
+        try:
+            import briefs as _briefs
+            b = _briefs.get_entity_brief(mem, query)
+            if b and (b.get("fact_count", 0) + b.get("rel_count", 0)) >= 1:
+                rel_briefs.append({
+                    "entity_id": b["entity_id"],
+                    "name": b["name"],
+                    "type": b["type"],
+                    "brief_md": b["brief_md"],
+                })
+        except Exception:
+            rel_briefs = []
     if not res:
         empty_payload = {
             "results": [], "confidence": conf, "max_coverage": cov,
@@ -220,6 +238,10 @@ def memory_recall(
         }
         if rel_lessons:
             empty_payload["relevant_lessons"] = rel_lessons
+        if rel_facts:
+            empty_payload["relevant_facts"] = rel_facts
+        if rel_briefs:
+            empty_payload["relevant_briefs"] = rel_briefs
         return _j(empty_payload)
     out = []
     for r in res:
@@ -240,6 +262,10 @@ def memory_recall(
                "order": order, "mode": mode, "session_id": session_id or None}
     if rel_lessons:
         payload["relevant_lessons"] = rel_lessons
+    if rel_facts:
+        payload["relevant_facts"] = rel_facts
+    if rel_briefs:
+        payload["relevant_briefs"] = rel_briefs
     if conf == "bassa":
         payload["warning"] = (
             "SOSTEGNO DEBOLE: nessun episodio contiene la maggior parte dei "
@@ -722,6 +748,70 @@ def memory_stats() -> str:
     """Dimensioni e contatori dell'archivio."""
     try:
         return _j(mem.stats())
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Dossier vivo entita'", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_entity_brief(
+    entity: str = Field(..., description="Nome o ID dell'entita'"),
+) -> str:
+    """Restituisce il dossier vivo dell'entita' con fatti, relazioni e open_loops."""
+    try:
+        import briefs as _briefs
+        b = _briefs.get_entity_brief(mem, entity)
+        if not b:
+            return _j({"found": False, "entity": entity})
+        return _j({"found": True, **b})
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Radar scadenze e attese", "readOnlyHint": True,
+                       "idempotentHint": True})
+def memory_radar(
+    include_closed: bool = Field(False, description="True = include voci chiuse/scadute"),
+    limit: int = Field(15, description="Numero massimo di voci", ge=1, le=100),
+) -> str:
+    """Elenca scadenze, preventivi a termine, follow-up aperti e contraddizioni."""
+    try:
+        import radar as _radar
+        return _j(_radar.list_radar(mem, include_closed=include_closed, limit=limit))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Chiudi voce radar", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_close_loop(
+    loop_id: int = Field(..., description="Id voce in open_loops (da memory_radar)"),
+    status: str = Field("done", description="done | dismissed"),
+    reason: str = Field("", description="Motivazione chiusura"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Chiude o archivia una scadenza / follow-up dal radar."""
+    try:
+        import radar as _radar
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(_radar.close_loop(mem, loop_id, status, reason, a), a))
+    except Exception as e:
+        return _err(e)
+
+
+@mcp.tool(annotations={"title": "Risolvi fusione lezioni", "readOnlyHint": False,
+                       "destructiveHint": False})
+def memory_resolve_lesson_merge(
+    merge_id: int = Field(..., description="Id proposta in lesson_merges"),
+    decision: str = Field(..., description="accept | reject"),
+    reason: str = Field("", description="Motivazione"),
+    agent: str = Field("", description="Vuoto = namespace"),
+) -> str:
+    """Approva o rifiuta una fusione di lezioni simili proposta dall'evoluzione."""
+    try:
+        import lessons_evo as _le
+        a = _agent(agent, write=True)
+        return _j(_warn_unknown(_le.resolve_lesson_merge(mem, merge_id, decision, a, reason), a))
     except Exception as e:
         return _err(e)
 

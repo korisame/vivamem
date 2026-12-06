@@ -34,6 +34,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections import deque
@@ -228,6 +229,22 @@ def _count_tokens(text: str) -> int:
         return _c.count_tokens(text)
     except Exception:
         return len((text or "").encode("utf-8"))
+
+
+def _count_tokens_fast(text: str) -> int:
+    """Conteggio token non bloccante per RecallResult: usa tiktoken solo se
+    compiler._ENCODER e' gia' inizializzato in memoria, altrimenti evita ~340ms
+    di caricamento BPE stimando in modo sicuro i byte UTF-8 / 4."""
+    comp = sys.modules.get("compiler")
+    enc = getattr(comp, "_ENCODER", None) if comp is not None else None
+    if enc:
+        try:
+            return len(enc.encode(text or "", disallowed_special=()))
+        except Exception:
+            pass
+    if not text:
+        return 0
+    return max(1, (len(text.encode("utf-8")) + 3) // 4)
 
 
 @dataclass
@@ -771,7 +788,31 @@ class VivaMem:
                 if self.semantic_enabled():
                     try:
                         import embed as _embed
-                        sem_rows = _embed.search(self, query, 100)
+                        has_filters = (since_ts is not None or kind is not None
+                                       or agent is not None or session_id is not None)
+                        if has_filters:
+                            conds = ["tier='curated'"]
+                            qparams: list = []
+                            if since_ts is not None:
+                                conds.append("ts >= ?"); qparams.append(since_ts)
+                            if kind is not None:
+                                conds.append("kind = ?"); qparams.append(kind)
+                            if agent is not None:
+                                conds.append("agent = ?"); qparams.append(agent)
+                            if session_id is not None:
+                                conds.append("session_id = ?"); qparams.append(session_id)
+                            eligible_ids = {
+                                int(r[0]) for r in self.con.execute(
+                                    f"SELECT id FROM episodes WHERE {' AND '.join(conds)}",
+                                    qparams)
+                            }
+                            try:
+                                sem_rows = _embed.search(
+                                    self, query, 100, eligible_ids=eligible_ids)
+                            except TypeError:
+                                sem_rows = _embed.search(self, query, 100)
+                        else:
+                            sem_rows = _embed.search(self, query, 100)
                         sem_error = bool(_embed.last_search_failed())
                     except Exception:
                         sem_rows, sem_error = [], True
@@ -843,7 +884,7 @@ class VivaMem:
                     session_id=r["session_id"] if "session_id" in keys else None,
                     source_kind=r["source_kind"] if "source_kind" in keys else None,
                     trust=r["trust"] if "trust" in keys else None,
-                    est_tokens=_count_tokens(r["content"])))
+                    est_tokens=_count_tokens_fast(r["content"])))
             if with_context and out:
                 out += self._contiguity(out, filters=f, any_kind=context_any_kind)
 
@@ -884,17 +925,69 @@ class VivaMem:
                     pass
             return out
 
+    @staticmethod
+    def _aggregate_pending(
+        items: list[tuple[float, int]],
+        edge_items: list[tuple[float, int]],
+    ) -> tuple[dict[int, tuple[int, float]], dict[int, tuple[int, float]]]:
+        agg: dict[int, tuple[int, float]] = {}
+        for ts, eid in items:
+            n, last = agg.get(eid, (0, 0.0))
+            agg[eid] = (n + 1, max(last, ts))
+        agg_edge: dict[int, tuple[int, float]] = {}
+        for ts, edge_id in edge_items:
+            n, last = agg_edge.get(edge_id, (0, 0.0))
+            agg_edge[edge_id] = (n + 1, max(last, ts))
+        return agg, agg_edge
+
+    def _apply_pending_dml(
+        self,
+        agg: dict[int, tuple[int, float]],
+        agg_edge: dict[int, tuple[int, float]],
+        rlog_rows: list[tuple],
+    ) -> int:
+        if agg:
+            self.con.executemany(
+                "UPDATE episodes SET access_count=access_count+?, "
+                "last_access=MAX(COALESCE(last_access,0), ?) WHERE id=?",
+                [(n, last, eid) for eid, (n, last) in agg.items()])
+        if agg_edge:
+            self.con.executemany(
+                "UPDATE edges SET recall_count=recall_count+?, "
+                "last_recall_at=MAX(COALESCE(last_recall_at,0), ?) WHERE id=?",
+                [(n, last, edge_id) for edge_id, (n, last) in agg_edge.items()])
+        if rlog_rows:
+            self.con.executemany(
+                "INSERT INTO recall_log (ts, agent, query, k, n_results, "
+                "ids, latency_ms, branches) VALUES (?,?,?,?,?,?,?,?)",
+                rlog_rows)
+        return len(agg) + len(agg_edge) + len(rlog_rows)
+
+    def _restore_pending(
+        self,
+        items: list[tuple[float, int]],
+        edge_items: list[tuple[float, int]],
+        rlog_rows: list[tuple],
+    ) -> None:
+        self._pending_access.extend(items)
+        self._pending_edge_recall.extend(edge_items)
+        self._pending_recall_log.extend(rlog_rows)
+
     def _write_recall_log_quick(self, row: tuple) -> bool:
-        """Inserts recall_log with a 50 ms write-lock budget; queues on
+        """Inserts recall_log (and piggybacks any queued access_count / edge
+        recall_count updates) with a 50 ms write-lock budget; queues on
         contention so read queries never stall behind background writers."""
-        sql = ("INSERT INTO recall_log (ts, agent, query, k, n_results, "
-               "ids, latency_ms, branches) VALUES (?,?,?,?,?,?,?,?)")
         with self._wlock:
+            items = list(self._pending_access)
+            self._pending_access.clear()
+            edge_items = list(self._pending_edge_recall)
+            self._pending_edge_recall.clear()
+            rows = list(self._pending_recall_log)
+            self._pending_recall_log.clear()
+            rows.append(row)
+            agg, agg_edge = self._aggregate_pending(items, edge_items)
             if self._txn_depth > 0:
-                rows = list(self._pending_recall_log)
-                self._pending_recall_log.clear()
-                rows.append(row)
-                self.con.executemany(sql, rows)
+                self._apply_pending_dml(agg, agg_edge, rows)
                 return True
             try:
                 self.con.execute("PRAGMA busy_timeout=50")
@@ -903,14 +996,11 @@ class VivaMem:
                         self.con.execute("BEGIN IMMEDIATE")
                 except sqlite3.OperationalError as e:
                     if "locked" in str(e).lower() or "busy" in str(e).lower():
-                        self._pending_recall_log.append(row)
+                        self._restore_pending(items, edge_items, rows)
                         return False
                     raise
-                rows = list(self._pending_recall_log)
-                self._pending_recall_log.clear()
-                rows.append(row)
                 try:
-                    self.con.executemany(sql, rows)
+                    self._apply_pending_dml(agg, agg_edge, rows)
                     self.con.commit()
                     return True
                 except Exception:
@@ -918,8 +1008,7 @@ class VivaMem:
                         self.con.rollback()
                     except Exception:
                         pass
-                    for r in rows:
-                        self._pending_recall_log.append(r)
+                    self._restore_pending(items, edge_items, rows)
                     raise
             finally:
                 try:
@@ -988,7 +1077,7 @@ class VivaMem:
                         tags=nb["tags"], score=0.0, context_of=r.id,
                         session_id=nb["session_id"], source_kind=nb["source_kind"],
                         trust=nb["trust"],
-                        est_tokens=_count_tokens(nb["content"][:cap])))
+                        est_tokens=_count_tokens_fast(nb["content"][:cap])))
         return extra
 
     _semantic: Optional[bool] = None
@@ -1058,34 +1147,12 @@ class VivaMem:
             self._pending_edge_recall.clear()
             rlog_items = list(self._pending_recall_log)
             self._pending_recall_log.clear()
-            agg: dict[int, tuple[int, float]] = {}
-            for ts, eid in items:
-                n, last = agg.get(eid, (0, 0.0))
-                agg[eid] = (n + 1, max(last, ts))
-            agg_edge: dict[int, tuple[int, float]] = {}
-            for ts, edge_id in edge_items:
-                n, last = agg_edge.get(edge_id, (0, 0.0))
-                agg_edge[edge_id] = (n + 1, max(last, ts))
+            agg, agg_edge = self._aggregate_pending(items, edge_items)
             try:
                 with self.write():
-                    if agg:
-                        self.con.executemany(
-                            "UPDATE episodes SET access_count=access_count+?, "
-                            "last_access=MAX(COALESCE(last_access,0), ?) WHERE id=?",
-                            [(n, last, eid) for eid, (n, last) in agg.items()])
-                    if agg_edge:
-                        self.con.executemany(
-                            "UPDATE edges SET recall_count=recall_count+?, "
-                            "last_recall_at=MAX(COALESCE(last_recall_at,0), ?) WHERE id=?",
-                            [(n, last, edge_id) for edge_id, (n, last) in agg_edge.items()])
-                    if rlog_items:
-                        self.con.executemany(
-                            "INSERT INTO recall_log (ts, agent, query, k, n_results, "
-                            "ids, latency_ms, branches) VALUES (?,?,?,?,?,?,?,?)",
-                            rlog_items)
+                    return self._apply_pending_dml(agg, agg_edge, rlog_items)
             except Exception:
                 return 0
-            return len(agg) + len(agg_edge) + len(rlog_items)
 
     def get_episode(self, episode_id: int) -> Optional[dict]:
         with self._wlock:
@@ -1694,6 +1761,346 @@ class VivaMem:
             scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
             return [x[4] for x in scored[:limit]]
 
+    def recall_facts(self, query: str, limit: int = 5) -> list[dict]:
+        """Recupero deterministico read-only di fatti attivi tramite edges_fts
+        e matching entita' nel grafo (VivaMem v4.0). Non scrive nulla."""
+        qtok = _rank.tokens(query)
+        if not qtok or limit <= 0:
+            return []
+        with self._wlock:
+            import graph as _g
+            act, actp = _g.active_edge_sql(alias="e")
+            seen: dict[int, dict] = {}
+            has_fts = self.con.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='edges_fts'"
+            ).fetchone()[0]
+            if has_fts:
+                pool_limit = max(limit * 6, 20)
+                sql = (
+                    f"SELECT e.id, s.name AS subject, e.relation, e.slot, e.aspect, "
+                    f"COALESCE(e.value, t.name, '') AS object, "
+                    f"(e.target_id IS NOT NULL) AS target_is_entity, "
+                    f"e.fact, e.confidence, e.valid_at, e.valid_until, "
+                    f"e.source_episode_id, e.state_rank "
+                    f"FROM edges_fts f "
+                    f"JOIN edges e ON e.id = f.rowid "
+                    f"JOIN entities s ON s.id = e.source_id "
+                    f"LEFT JOIN entities t ON t.id = e.target_id "
+                    f"WHERE edges_fts MATCH ? AND {act} "
+                    f"ORDER BY bm25(edges_fts, 2.0, 1.0, 1.0) LIMIT ?"
+                )
+                for mode in ("and", "or"):
+                    q = _rank.fts_query(query, mode)
+                    if q == '""':
+                        continue
+                    try:
+                        rows = self.con.execute(sql, [q] + actp + [pool_limit]).fetchall()
+                    except sqlite3.OperationalError:
+                        rows = []
+                    for r in rows:
+                        eid = int(r["id"])
+                        if eid not in seen:
+                            seen[eid] = dict(r)
+                    if len(seen) >= limit and mode == "and":
+                        break
+
+            # Fallback/boost tramite entita' trovate per query o token lunghi
+            if len(seen) < limit:
+                cand_eids: set[int] = set()
+                probes = [query.strip()]
+                probes.extend([t for t in qtok if len(t) >= 4][:6])
+                for pr in probes:
+                    hit = self.graph.resolve_entity(pr, create=False)
+                    if hit and hit.get("id"):
+                        cand_eids.add(int(hit["id"]))
+                if cand_eids:
+                    eph = ",".join("?" * len(cand_eids))
+                    elist = sorted(cand_eids)
+                    rows = self.con.execute(
+                        f"SELECT e.id, s.name AS subject, e.relation, e.slot, e.aspect, "
+                        f"COALESCE(e.value, t.name, '') AS object, "
+                        f"(e.target_id IS NOT NULL) AS target_is_entity, "
+                        f"e.fact, e.confidence, e.valid_at, e.valid_until, "
+                        f"e.source_episode_id, e.state_rank "
+                        f"FROM edges e "
+                        f"JOIN entities s ON s.id = e.source_id "
+                        f"LEFT JOIN entities t ON t.id = e.target_id "
+                        f"WHERE (e.source_id IN ({eph}) OR e.target_id IN ({eph})) AND {act} "
+                        f"ORDER BY e.state_rank DESC, e.confidence DESC, e.id DESC LIMIT ?",
+                        elist + elist + actp + [limit * 4],
+                    ).fetchall()
+                    for r in rows:
+                        eid = int(r["id"])
+                        if eid not in seen:
+                            seen[eid] = dict(r)
+
+            if not seen:
+                return []
+            scored: list[tuple] = []
+            for d in seen.values():
+                text = f"{d['subject']} {d['relation']} {d['fact']} {d['object']}"
+                cov = _rank.coverage(text, qtok)
+                matched = round(cov * len(qtok))
+                subj_hit = _rank.coverage(str(d["subject"]), qtok) >= 0.5
+                if not (cov >= 0.45 or matched >= 2 or (subj_hit and matched >= 1)):
+                    continue
+                scored.append((
+                    -round(cov, 3),
+                    -float(d["confidence"] or 0.0),
+                    -float(d["state_rank"] or 0.0),
+                    -int(d["id"]),
+                    {
+                        "id": int(d["id"]),
+                        "subject": d["subject"],
+                        "relation": d["relation"],
+                        "slot": d["slot"],
+                        "aspect": d["aspect"] or "",
+                        "object": d["object"],
+                        "target_is_entity": bool(d["target_is_entity"]),
+                        "fact": d["fact"],
+                        "confidence": round(float(d["confidence"] or 0.0), 3),
+                        "valid_at": d["valid_at"],
+                        "valid_until": d["valid_until"],
+                        "source_episode_id": d["source_episode_id"],
+                        "coverage": round(cov, 3),
+                    },
+                ))
+            scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            return [x[4] for x in scored[:limit]]
+
+    def auto_recall(
+        self,
+        prompt: str,
+        *,
+        agent: str | None = None,
+        max_facts: int = 3,
+        max_lessons: int = 2,
+        max_briefs: int = 1,
+        max_loops: int = 1,
+        max_chars: int = 1100,
+        min_score: float = 0.32,
+        exclude_keys: set[str] | None = None,
+    ) -> dict:
+        """Memoria a riflesso read-only per UserPromptSubmit / pre_llm_call:
+        estrae fatti, lezioni, dossier ed open_loops ad alta confidenza. Se nulla
+        supera la soglia o il prompt e' banale, injected=False (0 token)."""
+        t0 = time.monotonic()
+        p = " ".join((prompt or "").split())
+        trivial = {
+            "ok", "si", "sì", "no", "vai", "fatto", "grazie", "perfetto",
+            "continua", "hello", "ciao", "hey", "thanks", "yes", "va bene",
+            "procedi", "avanti", "ricevuto", "bene", "ottimo", "fatto tutto",
+        }
+        trivial_words = {
+            "ok", "si", "sì", "no", "vai", "fatto", "grazie", "perfetto",
+            "continua", "hello", "ciao", "hey", "thanks", "yes", "va", "bene",
+            "procedi", "avanti", "ricevuto", "ottimo", "tutto", "apposto",
+        }
+        low_clean = p.lower().rstrip("!.?,;:")
+        p_words = re.findall(r"\w+", low_clean)
+        if len(p) < 12 or low_clean in trivial or (p_words and len(p_words) <= 4 and all(w in trivial_words for w in p_words)):
+            return {"injected": False, "text": "", "reason": "trivial_prompt",
+                    "keys": [], "facts": [], "lessons": [], "briefs": [], "loops": [],
+                    "latency_ms": round((time.monotonic() - t0) * 1000, 2)}
+        qtok = _rank.tokens(p)
+        if not qtok:
+            return {"injected": False, "text": "", "reason": "no_tokens",
+                    "keys": [], "facts": [], "lessons": [], "briefs": [], "loops": [],
+                    "latency_ms": round((time.monotonic() - t0) * 1000, 2)}
+
+        excl = exclude_keys or set()
+        candidates: list[dict] = []
+
+        facts = self.recall_facts(p, limit=max(max_facts * 3, 6)) if max_facts > 0 else []
+        for f in facts:
+            key = f"fact:{f['id']}"
+            if key in excl:
+                continue
+            candidates.append({
+                "kind": "fact",
+                "key": key,
+                "doc": f"{f['subject']} {f['relation']} {f['object']} | {f['fact']}",
+                "cov": float(f.get("coverage", 0.0)),
+                "bonus": min(1.0, float(f.get("confidence", 0.7))),
+                "item": f,
+            })
+
+        lessons = (
+            self.recall_lessons(p, agent=agent, limit=max(max_lessons * 3, 6))
+            if max_lessons > 0 else []
+        )
+        for l in lessons:
+            key = f"lesson:{l['id']}"
+            if key in excl:
+                continue
+            candidates.append({
+                "kind": "lesson",
+                "key": key,
+                "doc": f"[{l['scope']}] {l['lesson']}",
+                "cov": float(l.get("coverage", 0.0)),
+                "bonus": min(1.0, 0.5 + 0.1 * int(l.get("used_count", 0) or 0)),
+                "item": l,
+            })
+
+        if max_briefs > 0:
+            try:
+                import briefs as _briefs
+                matched_brief = None
+                # Match esatto sull'intero prompt o su bigrammi / token >= 4
+                words = re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", p)
+                probes = [p]
+                for i in range(max(0, len(words) - 1)):
+                    probes.append(f"{words[i]} {words[i + 1]}")
+                probes.extend([w for w in words if len(w) >= 4])
+                seen_eids: set[int] = set()
+                for pr in probes[:12]:
+                    hit = self.graph.resolve_entity(pr, create=False)
+                    if not hit:
+                        continue
+                    eid = int(hit["id"])
+                    if eid in seen_eids or f"brief:{eid}" in excl:
+                        continue
+                    seen_eids.add(eid)
+                    if hit.get("status") in ("matched_key", "matched_alias", "matched_norm"):
+                        b = _briefs.get_entity_brief(self, str(eid))
+                        if b and (b.get("fact_count", 0) + b.get("rel_count", 0)) >= 2:
+                            matched_brief = b
+                            break
+                if matched_brief:
+                    candidates.append({
+                        "kind": "brief",
+                        "key": f"brief:{matched_brief['entity_id']}",
+                        "doc": matched_brief["brief_md"],
+                        "cov": max(0.55, _rank.coverage(matched_brief["brief_md"], qtok)),
+                        "bonus": 0.9,
+                        "item": matched_brief,
+                    })
+            except Exception:
+                pass
+
+        if max_loops > 0:
+            try:
+                has_loops = self.con.execute(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='open_loops'"
+                ).fetchone()[0]
+                if has_loops:
+                    for lr in self.con.execute(
+                        "SELECT id, kind, title, entity_name, due_at, source_episode_id "
+                        "FROM open_loops WHERE status='open' ORDER BY due_at IS NULL ASC, due_at ASC LIMIT 40"
+                    ).fetchall():
+                        key = f"loop:{lr['id']}"
+                        if key in excl:
+                            continue
+                        cov = _rank.coverage(f"{lr['entity_name'] or ''} {lr['title']}", qtok)
+                        if cov >= 0.35:
+                            candidates.append({
+                                "kind": "loop",
+                                "key": key,
+                                "doc": f"[{lr['kind']}] {lr['title']}",
+                                "cov": cov,
+                                "bonus": 0.85 if lr["due_at"] else 0.70,
+                                "item": dict(lr),
+                            })
+            except Exception:
+                pass
+
+        if not candidates:
+            return {"injected": False, "text": "", "reason": "no_candidates",
+                    "keys": [], "facts": [], "lessons": [], "briefs": [], "loops": [],
+                    "latency_ms": round((time.monotonic() - t0) * 1000, 2)}
+
+        rerank_scores = None
+        try:
+            import embed as _embed
+            rerank_scores = _embed.rerank_socket(p, [c["doc"][:1200] for c in candidates[:30]])
+        except Exception:
+            rerank_scores = None
+
+        for idx, c in enumerate(candidates):
+            if rerank_scores is not None and idx < len(rerank_scores):
+                sc = 0.65 * float(rerank_scores[idx]) + 0.35 * c["cov"]
+            else:
+                sc = 0.72 * c["cov"] + 0.28 * c["bonus"]
+            c["score"] = round(min(1.0, max(0.0, sc)), 4)
+
+        passed = [c for c in candidates if c["score"] >= float(min_score)]
+        passed.sort(key=lambda c: (-c["score"], -c["cov"]))
+
+        sel_facts = [c for c in passed if c["kind"] == "fact"][:max_facts]
+        sel_lessons = [c for c in passed if c["kind"] == "lesson"][:max_lessons]
+        sel_briefs = [c for c in passed if c["kind"] == "brief"][:max_briefs]
+        sel_loops = [c for c in passed if c["kind"] == "loop"][:max_loops]
+
+        if not (sel_facts or sel_lessons or sel_briefs or sel_loops):
+            return {"injected": False, "text": "", "reason": "below_threshold",
+                    "keys": [], "facts": [], "lessons": [], "briefs": [], "loops": [],
+                    "latency_ms": round((time.monotonic() - t0) * 1000, 2)}
+
+        lines = ["<vivamem-recall>"]
+        kept_keys: list[str] = []
+
+        def _try_add(line: str, key: str, header: str | None = None) -> bool:
+            cur_txt = "\n".join(lines)
+            hdr_part = f"\n{header}" if header else ""
+            projected = len(cur_txt) + len(hdr_part) + len(line) + len("\n</vivamem-recall>") + 2
+            if projected > max_chars:
+                return False
+            if header:
+                lines.append(header)
+            lines.append(line)
+            if key not in kept_keys:
+                kept_keys.append(key)
+            return True
+
+        if sel_facts:
+            hdr_added = False
+            for c in sel_facts:
+                f = c["item"]
+                src = f" [ep:{f['source_episode_id']}]" if f.get("source_episode_id") else ""
+                if _try_add(f"- {f['fact']}{src}", c["key"], None if hdr_added else "[Fatti]"):
+                    hdr_added = True
+        if sel_briefs:
+            for c in sel_briefs:
+                b = c["item"]
+                short_b = "\n".join(b["brief_md"].splitlines()[:5])
+                _try_add(short_b[:380], c["key"], "[Dossier]")
+        if sel_lessons:
+            hdr_added = False
+            for c in sel_lessons:
+                l = c["item"]
+                txt = " ".join(str(l["lesson"]).split())
+                if len(txt) > 190:
+                    txt = txt[:187].rsplit(" ", 1)[0] + "..."
+                if _try_add(f"- [L{l['id']}|{l['scope']}] {txt}", c["key"], None if hdr_added else "[Lezioni]"):
+                    hdr_added = True
+        if sel_loops:
+            hdr_added = False
+            for c in sel_loops:
+                lp = c["item"]
+                due = (" (" + time.strftime("%Y-%m-%d", time.localtime(float(lp["due_at"]))) + ")"
+                       if lp.get("due_at") else "")
+                if _try_add(f"- [#{lp['id']}|{lp['kind']}]{due} {lp['title']}", c["key"],
+                            None if hdr_added else "[Scadenze/Attese]"):
+                    hdr_added = True
+
+        if not kept_keys:
+            return {"injected": False, "text": "", "reason": "budget_tight",
+                    "keys": [], "facts": [], "lessons": [], "briefs": [], "loops": [],
+                    "latency_ms": round((time.monotonic() - t0) * 1000, 2)}
+
+        lines.append("</vivamem-recall>")
+        text = "\n".join(lines)
+        return {
+            "injected": True,
+            "text": text,
+            "keys": kept_keys,
+            "facts": [c["item"] for c in sel_facts if c["key"] in kept_keys],
+            "lessons": [c["item"] for c in sel_lessons if c["key"] in kept_keys],
+            "briefs": [c["item"] for c in sel_briefs if c["key"] in kept_keys],
+            "loops": [c["item"] for c in sel_loops if c["key"] in kept_keys],
+            "latency_ms": round((time.monotonic() - t0) * 1000, 2),
+        }
+
     def lesson_used(self, lesson_id: int, episode_id: int | None = None) -> dict:
         """Segnale di UTILITA' reale, l'unico che conta per tenere viva una
         lezione. Deve essere dichiarato esplicitamente: e' l'equivalente povero
@@ -2201,6 +2608,15 @@ class VivaMem:
                     lines.append(f"- [{d}|{r['agent']}|{r['kind']}|ep:{r['id']}]{rep} "
                                  f"{r['c']}")
                 lines.append("")
+
+            try:
+                import radar as _radar
+                rad_md = _radar.render_radar_digest(self, max_items=5)
+                if rad_md:
+                    lines.append(rad_md)
+                    lines.append("")
+            except Exception:
+                pass
 
             alerts = self._state_alerts(now=now)
             if alerts:

@@ -1,0 +1,2220 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VivaMem Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/favicon.svg" />
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius: 12px;
+      --radius-sm: 8px;
+      --radius-pill: 999px;
+      --trans: 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    html[data-theme="dark"] {
+      --bg: #141312;
+      --surface: #1B1918;
+      --surface-2: #22201E;
+      --surface-3: #2A2724;
+      --border: #2F2B27;
+      --border-strong: #413B35;
+      --text: #F4EFEA;
+      --text-muted: #ADA399;
+      --text-dim: #968C82;
+      --accent: #D99B52;
+      --accent-hover: #E5AA65;
+      --accent-soft: rgba(217, 155, 82, 0.14);
+      --accent-fg: #18130D;
+      --ok: #5FA777;
+      --ok-soft: rgba(95, 167, 119, 0.14);
+      --warn: #D99B52;
+      --warn-soft: rgba(217, 155, 82, 0.15);
+      --danger: #D86A5C;
+      --danger-soft: rgba(216, 106, 92, 0.15);
+      --info: #5CA8A6;
+      --info-soft: rgba(92, 168, 166, 0.15);
+      --sem: #8B93D8;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+      --canvas-bg: #161413;
+      color-scheme: dark;
+    }
+    html[data-theme="light"] {
+      --bg: #F6F3EE;
+      --surface: #FFFFFF;
+      --surface-2: #EFEAE2;
+      --surface-3: #E6DFD5;
+      --border: #DDD4C8;
+      --border-strong: #C6BBA9;
+      --text: #1F1B17;
+      --text-muted: #61584E;
+      --text-dim: #696056;
+      --accent: #9E5E16;
+      --accent-hover: #834D10;
+      --accent-soft: rgba(158, 94, 22, 0.12);
+      --accent-fg: #FFFFFF;
+      --ok: #2D6F47;
+      --ok-soft: rgba(45, 111, 71, 0.12);
+      --warn: #9E5E16;
+      --warn-soft: rgba(158, 94, 22, 0.12);
+      --danger: #B34033;
+      --danger-soft: rgba(179, 64, 51, 0.12);
+      --info: #256C6A;
+      --info-soft: rgba(37, 108, 106, 0.12);
+      --sem: #4A549C;
+      --shadow: 0 10px 28px rgba(31, 27, 23, 0.12);
+      --canvas-bg: #FAF8F5;
+      color-scheme: light;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+    ::selection { background: var(--accent-soft); color: var(--text); }
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--text-dim); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+    .mono, code, pre { font-family: var(--font-mono); }
+    .num { font-variant-numeric: tabular-nums; }
+    .hidden { display: none !important; }
+
+    /* Buttons & Inputs */
+    button, input, select, textarea {
+      font-family: inherit;
+      font-size: 13px;
+      color: var(--text);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 13px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      font-weight: 500;
+      cursor: pointer;
+      transition: background var(--trans), border-color var(--trans), opacity var(--trans);
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: var(--surface-3); border-color: var(--text-dim); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 600;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-ok { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+    .btn-ok:hover:not(:disabled) { background: var(--ok); color: #fff; }
+    .btn-danger { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
+    .btn-danger:hover:not(:disabled) { background: var(--danger); color: #fff; }
+    .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
+    .btn-icon { width: 34px; padding: 0; }
+
+    .input, .select, .textarea {
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 7px 10px;
+      color: var(--text);
+      transition: border-color var(--trans), background var(--trans);
+    }
+    .input, .select { height: 34px; }
+    .textarea { min-height: 74px; resize: vertical; line-height: 1.45; }
+    .input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--accent); }
+    .input::placeholder, .textarea::placeholder { color: var(--text-dim); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      background: var(--surface-3);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .badge-ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+    .badge-warn { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+    .badge-danger { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+    .badge-info { background: var(--info-soft); color: var(--info); border-color: transparent; }
+
+    .ep-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      margin: 0 2px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      vertical-align: baseline;
+    }
+    .ep-pill:hover { background: var(--accent); color: var(--accent-fg); }
+
+    /* Login Gate */
+    #login-view {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+    }
+    .login-panel {
+      width: 100%;
+      max-width: 420px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      box-shadow: var(--shadow);
+    }
+    .login-brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .login-brand h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
+    .login-desc { margin: 0 0 18px 0; color: var(--text-muted); font-size: 13px; }
+    .login-field { display: flex; gap: 8px; margin-bottom: 12px; }
+    .login-err {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 12px;
+    }
+    .login-note {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      color: var(--text-dim);
+      font-size: 12px;
+    }
+
+    /* App Layout */
+    #app-shell {
+      display: grid;
+      grid-template-columns: 228px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      padding: 16px 12px;
+      z-index: 30;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 6px 16px 6px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 12px;
+    }
+    .brand-left { display: flex; align-items: center; gap: 10px; }
+    .brand-title { font-size: 15px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 12px; color: var(--text-dim); }
+    .nav-list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+    .nav-btn {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      height: 36px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background var(--trans), color var(--trans);
+    }
+    .nav-btn:hover { background: var(--surface-2); color: var(--text); }
+    .nav-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
+    .nav-badge {
+      margin-left: auto;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      background: var(--surface-3);
+      color: var(--text-muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .nav-btn.active .nav-badge { background: var(--accent); color: var(--accent-fg); }
+    .sidebar-foot {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .embed-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: var(--text-dim); }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .foot-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+
+    .mobile-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 25;
+    }
+    .sidebar-backdrop { display: none; }
+
+    .main {
+      min-width: 0;
+      padding: 22px 26px 40px 26px;
+      max-width: 1440px;
+      width: 100%;
+    }
+    .view-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .view-head > div { min-width: 0; max-width: 100%; }
+    .view-head h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; }
+    .view-sub { margin: 2px 0 0 0; font-size: 12.5px; color: var(--text-muted); overflow-wrap: anywhere; }
+
+    /* Surface blocks */
+    .panel {
+      min-width: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+    .panel + .panel { margin-top: 16px; }
+    .panel-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 0 0 12px 0;
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    /* Metric strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--border);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .kpi-cell {
+      background: var(--surface);
+      padding: 13px 14px;
+    }
+    .kpi-label { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 21px; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+    .kpi-note { font-size: 12px; color: var(--text-dim); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+    .kpi-grid-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; align-items: start; }
+    .two-col > *, .graph-split > *, .item-row { min-width: 0; }
+    .graph-split { display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 16px; align-items: start; }
+
+    /* Tables & Rows */
+    .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .data-table th {
+      text-align: left;
+      padding: 8px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .data-table td {
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    .data-table tr:last-child td { border-bottom: none; }
+    .data-table tr.clickable { cursor: pointer; }
+    .data-table tr.clickable:hover td { background: var(--surface-2); }
+
+    .item-list { display: flex; flex-direction: column; gap: 8px; }
+    .item-row {
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    .item-row.interactive { cursor: pointer; transition: border-color var(--trans), background var(--trans); }
+    .item-row.interactive:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    .row-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    /* Auto-recall simulator */
+    .sim-controls { display: grid; grid-template-columns: 1fr 160px auto; gap: 10px; align-items: start; }
+    .sim-output {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .sim-pre {
+      margin: 8px 0 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text);
+    }
+
+    /* Search controls & X-Ray */
+    .filter-bar {
+      display: grid;
+      grid-template-columns: minmax(220px, 1fr) 90px 110px 115px 125px 95px auto;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .xray-wrap { margin-top: 9px; display: flex; flex-direction: column; gap: 5px; }
+    .xray-bar {
+      display: flex;
+      height: 7px;
+      width: 100%;
+      border-radius: 4px;
+      overflow: hidden;
+      background: var(--surface-3);
+    }
+    .xray-seg-lex { background: var(--accent); }
+    .xray-seg-rec { background: var(--info); }
+    .xray-seg-ent { background: var(--ok); }
+    .xray-seg-sem { background: var(--sem); }
+    .xray-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .xray-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; }
+
+    /* Time travel */
+    .tt-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 12px; }
+    .tt-axis {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .tt-axis label { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+    .tt-row { display: grid; grid-template-columns: 1fr 145px; gap: 10px; align-items: center; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+
+    /* Graph Canvas */
+    .graph-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    #graph-canvas-wrap {
+      position: relative;
+      height: 560px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--canvas-bg);
+      overflow: hidden;
+    }
+    #graph-canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    #graph-canvas:active { cursor: grabbing; }
+    .graph-legend {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .brief-panel { max-height: 612px; overflow-y: auto; }
+    .brief-line { margin: 5px 0; font-size: 12.5px; line-height: 1.5; }
+
+    /* Tabs & Curation */
+    .tab-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .tab-pill {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-muted);
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab-pill.active { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+    .diff-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+    .diff-box {
+      padding: 10px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+    }
+    .diff-label { font-size: 12px; font-weight: 600; color: var(--text-dim); margin-bottom: 4px; text-transform: uppercase; }
+    .action-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+
+    /* Drawer & Toast */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.5);
+      z-index: 60;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .drawer {
+      width: min(620px, 100vw);
+      height: 100%;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      padding: 20px;
+      overflow-y: auto;
+      box-shadow: var(--shadow);
+    }
+    .drawer-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 14px;
+    }
+    .drawer-content {
+      padding: 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 13px;
+      line-height: 1.55;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+
+    #toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 80;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-3);
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      font-size: 12.5px;
+      box-shadow: var(--shadow);
+      max-width: 380px;
+    }
+
+    .empty-state {
+      padding: 24px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+    }
+
+    /* Responsive */
+    @media (max-width: 1180px) {
+      .kpi-grid, .kpi-grid-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .two-col, .graph-split { grid-template-columns: 1fr; }
+      .filter-bar { grid-template-columns: 1fr 1fr 1fr; }
+    }
+    @media (max-width: 960px) {
+      #app-shell { grid-template-columns: 1fr; }
+      .mobile-bar { display: flex; }
+      .sidebar {
+        position: fixed;
+        left: 0;
+        top: 0;
+        transform: translateX(-100%);
+        transition: transform var(--trans);
+        width: 248px;
+        box-shadow: var(--shadow);
+      }
+      .sidebar.open { transform: translateX(0); }
+      .sidebar-backdrop.open {
+        display: block;
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.45);
+        z-index: 28;
+      }
+      .main { padding: 14px; }
+      .kpi-grid, .kpi-grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .sim-controls, .tt-controls, .diff-grid, .tt-row { grid-template-columns: 1fr; }
+      .filter-bar { grid-template-columns: 1fr; }
+      #graph-canvas-wrap { height: 420px; }
+    }
+  </style>
+</head>
+<body>
+
+<section id="login-view">
+  <div class="login-panel">
+    <div class="login-brand">
+      <svg width="34" height="34" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <rect width="64" height="64" rx="14" fill="#1B1918" stroke="#D99B52" stroke-opacity="0.4" stroke-width="2"/>
+        <circle cx="32" cy="32" r="20" stroke="#D99B52" stroke-width="2.5" stroke-dasharray="84 22" stroke-linecap="round"/>
+        <circle cx="32" cy="32" r="11.5" stroke="#5CA8A6" stroke-width="2" stroke-dasharray="48 16" stroke-linecap="round"/>
+        <path d="M32 16 L44 38 L20 38 Z" stroke="#F4EFEA" stroke-width="2" stroke-linejoin="round"/>
+        <circle cx="32" cy="32" r="3" fill="#D99B52"/>
+      </svg>
+      <div>
+        <h1>VivaMem Studio</h1>
+        <div class="brand-sub">Local Bi-Temporal Memory Workspace</div>
+      </div>
+    </div>
+    <p class="login-desc">
+      Authenticate with your local VivaMem HTTP bearer token from <code>~/.config/vivamem/http.token</code>.
+    </p>
+    <form id="login-form">
+      <div class="login-field">
+        <input id="login-token" class="input mono" type="password" autocomplete="current-password" placeholder="Paste bearer token..." required />
+        <button id="toggle-token-vis" class="btn btn-icon" type="button" title="Show or hide token" aria-label="Show or hide token">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
+      <button id="login-submit" class="btn btn-primary" style="width:100%" type="submit">Unlock Studio</button>
+    </form>
+    <div id="login-error" class="login-err hidden"></div>
+    <div class="login-note">
+      Bound strictly to <code>127.0.0.1</code> with an <code>HttpOnly</code> SameSite cookie. Never persisted to external storage.
+    </div>
+  </div>
+</section>
+
+<div id="app-shell" class="hidden">
+  <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+  <aside id="sidebar" class="sidebar">
+    <div class="brand-row">
+      <div class="brand-left">
+        <svg width="28" height="28" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect width="64" height="64" rx="14" fill="#1B1918" stroke="#D99B52" stroke-opacity="0.4" stroke-width="2"/>
+          <circle cx="32" cy="32" r="20" stroke="#D99B52" stroke-width="2.5" stroke-dasharray="84 22" stroke-linecap="round"/>
+          <circle cx="32" cy="32" r="11.5" stroke="#5CA8A6" stroke-width="2" stroke-dasharray="48 16" stroke-linecap="round"/>
+          <path d="M32 16 L44 38 L20 38 Z" stroke="#F4EFEA" stroke-width="2" stroke-linejoin="round"/>
+          <circle cx="32" cy="32" r="3" fill="#D99B52"/>
+        </svg>
+        <div>
+          <div class="brand-title">VivaMem</div>
+          <div id="schema-badge" class="brand-sub">Studio v4</div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="nav-list" aria-label="Primary navigation">
+      <button class="nav-btn active" data-view="overview" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+        <span>Overview</span>
+      </button>
+      <button class="nav-btn" data-view="recall" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <span>Search X-Ray</span>
+      </button>
+      <button class="nav-btn" data-view="timetravel" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>Time Travel</span>
+      </button>
+      <button class="nav-btn" data-view="graph" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="7" r="3"/><circle cx="12" cy="18" r="3"/><path d="m8.6 7.5 6.8-.3M7.5 8.6l3.2 6.8M16.5 9.6l-3.2 5.8"/></svg>
+        <span>Graph &amp; Briefs</span>
+      </button>
+      <button class="nav-btn" data-view="curation" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+        <span>Curation</span>
+        <span id="nav-badge-curation" class="nav-badge">0</span>
+      </button>
+      <button class="nav-btn" data-view="radar" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 17 7"/></svg>
+        <span>Radar</span>
+        <span id="nav-badge-radar" class="nav-badge">0</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="embed-status">
+        <span id="embed-dot" class="dot"></span>
+        <span id="embed-label" class="num">Embed: checking</span>
+      </div>
+      <div class="foot-actions">
+        <button id="theme-toggle" class="btn btn-sm" type="button">Light Theme</button>
+        <button id="logout-btn" class="btn btn-sm" type="button">Sign Out</button>
+      </div>
+    </div>
+  </aside>
+
+  <div style="min-width:0;display:flex;flex-direction:column;">
+    <header class="mobile-bar">
+      <button id="mobile-menu-btn" class="btn btn-sm" type="button">Menu</button>
+      <strong style="font-size:14px;">VivaMem Studio</strong>
+      <span id="mobile-radar-pill" class="badge">0 open</span>
+    </header>
+
+    <main class="main">
+      <!-- VIEW 1: OVERVIEW -->
+      <section id="view-overview" class="view">
+        <div class="view-head">
+          <div>
+            <h1>Memory Overview</h1>
+            <p id="overview-subtitle" class="view-sub">Loading archive status...</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="health-pill" class="badge">Checking</span>
+            <button id="overview-refresh" class="btn btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="kpi-grid" class="kpi-grid"></div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>Proactive Auto-Recall Simulator</span>
+            <span class="badge">Read-only 0-write hook preview</span>
+          </div>
+          <div class="sim-controls">
+            <textarea id="sim-prompt" class="textarea" rows="2" placeholder="Type a prompt to test if UserPromptSubmit auto-recall fires or stays at 0 tokens..."></textarea>
+            <select id="sim-agent" class="select">
+              <option value="">All scopes (shared)</option>
+              <option value="codex">codex</option>
+              <option value="claude-code">claude-code</option>
+              <option value="hermes">hermes</option>
+              <option value="antigravity">antigravity</option>
+            </select>
+            <button id="sim-run" class="btn btn-primary" type="button">Simulate Hook</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">
+            <button class="btn btn-sm sim-preset" data-prompt="ok grazie" type="button">Test Trivial ("ok grazie")</button>
+            <button class="btn btn-sm sim-preset" data-prompt="" id="sim-preset-entity" type="button">Test Sample Query</button>
+          </div>
+          <div id="sim-result" class="sim-output hidden"></div>
+        </div>
+
+        <div class="two-col" style="margin-top:16px;">
+          <div class="panel">
+            <div class="panel-title">
+              <span>Recent Curated Episodes</span>
+              <span class="badge">Click row to inspect</span>
+            </div>
+            <div style="overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>ID</th><th>Agent</th><th>Kind</th><th>Preview</th><th>Time</th></tr>
+                </thead>
+                <tbody id="recent-episodes-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-title">
+              <span>Recall Telemetry &amp; Hygiene</span>
+              <span id="avg-recall-badge" class="badge num">Avg 0 ms</span>
+            </div>
+            <div id="hygiene-summary" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+            <div style="overflow-x:auto;">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Query</th><th>Mode</th><th>Hits</th><th>Time</th></tr>
+                </thead>
+                <tbody id="recall-telemetry-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: SEARCH & X-RAY -->
+      <section id="view-recall" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Search &amp; RRF X-Ray</h1>
+            <p class="view-sub">Inspect lexical, recency, entity-graph, and semantic branch contributions per result (shortcut: <code>/</code>).</p>
+          </div>
+        </div>
+
+        <form id="recall-form" class="filter-bar">
+          <input id="recall-q" class="input" type="search" placeholder="Search episodes, decisions, entities, SKUs..." />
+          <input id="recall-k" class="input num" type="number" min="1" max="40" value="12" title="Max results (k)" />
+          <select id="recall-tier" class="select">
+            <option value="curated">curated</option>
+            <option value="bulk">bulk</option>
+          </select>
+          <select id="recall-kind" class="select">
+            <option value="">All kinds</option>
+            <option value="decision">decision</option>
+            <option value="note">note</option>
+            <option value="event">event</option>
+            <option value="error">error</option>
+            <option value="result">result</option>
+            <option value="message">message</option>
+          </select>
+          <input id="recall-agent" class="input" type="text" placeholder="Agent filter" />
+          <input id="recall-since" class="input num" type="number" min="1" placeholder="Days" title="Since days" />
+          <button class="btn btn-primary" type="submit">Search</button>
+        </form>
+
+        <div id="recall-meta-strip" class="row-meta hidden" style="margin-bottom:12px;"></div>
+        <div id="recall-context-band" class="two-col hidden" style="margin-bottom:14px;"></div>
+        <div id="recall-results" class="item-list">
+          <div class="empty-state">Enter a query above to inspect multi-branch retrieval, confidence coverage, facts, lessons, and entity dossiers.</div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: BI-TEMPORAL TIME TRAVEL -->
+      <section id="view-timetravel" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Bi-Temporal Time Travel</h1>
+            <p class="view-sub">Separate when a fact was true in the world (<code>Valid At</code>) from when the system learned it (<code>Known At</code>).</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">
+            <button class="btn btn-sm tt-preset" data-days="0" type="button">Now</button>
+            <button class="btn btn-sm tt-preset" data-days="7" type="button">7 days ago</button>
+            <button class="btn btn-sm tt-preset" data-days="30" type="button">30 days ago</button>
+            <button class="btn btn-sm tt-preset" data-days="90" type="button">90 days ago</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="tt-controls">
+            <div class="tt-axis">
+              <label><span>Valid At (World Truth Date)</span><span id="tt-valid-readout" class="mono">Now</span></label>
+              <div class="tt-row">
+                <input id="tt-valid-slider" type="range" min="0" max="100" value="100" />
+                <input id="tt-valid-date" class="input num" type="date" />
+              </div>
+            </div>
+            <div class="tt-axis">
+              <label><span>Known At (System Audit Date)</span><span id="tt-known-readout" class="mono">Now</span></label>
+              <div class="tt-row">
+                <input id="tt-known-slider" type="range" min="0" max="100" value="100" />
+                <input id="tt-known-date" class="input num" type="date" />
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="tt-entity" class="input" style="max-width:300px;" type="text" placeholder="Optional entity or fact filter..." />
+            <button id="tt-apply" class="btn btn-primary" type="button">Query Snapshot</button>
+            <div id="tt-delta-badges" style="display:flex;flex-wrap:wrap;gap:6px;margin-left:auto;"></div>
+          </div>
+        </div>
+
+        <div class="tab-row" style="margin-top:14px;">
+          <button class="tab-pill active tt-tab" data-tab="snapshot" type="button">Active in Snapshot</button>
+          <button class="tab-pill tt-tab" data-tab="added" type="button">Added After Date</button>
+          <button class="tab-pill tt-tab" data-tab="closed" type="button">Closed After Date</button>
+        </div>
+
+        <div class="panel" style="padding:8px 12px;overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr><th>Subject</th><th>Relation</th><th>Value / Target</th><th>Valid From</th><th>Recorded</th><th>Source</th></tr>
+            </thead>
+            <tbody id="tt-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- VIEW 4: GRAPH & LIVING BRIEFS -->
+      <section id="view-graph" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Entity Graph &amp; Living Briefs</h1>
+            <p class="view-sub">Click any node or relation target to load its citation-grounded Living Brief.</p>
+          </div>
+        </div>
+
+        <div class="graph-toolbar">
+          <input id="graph-q" class="input" list="graph-entities-datalist" style="max-width:290px;" type="text" placeholder="Search or pick entity..." />
+          <datalist id="graph-entities-datalist"></datalist>
+          <select id="graph-hops" class="select" style="width:105px;">
+            <option value="1">1 hop</option>
+            <option value="2" selected>2 hops</option>
+            <option value="3">3 hops</option>
+          </select>
+          <button id="graph-load" class="btn btn-primary" type="button">Focus Entity</button>
+          <button id="graph-reset" class="btn" type="button">Top Network</button>
+          <button id="graph-fit" class="btn" type="button">Center Zoom</button>
+        </div>
+
+        <div class="graph-split">
+          <div id="graph-canvas-wrap">
+            <canvas id="graph-canvas"></canvas>
+            <div class="graph-legend">
+              <span><span class="xray-swatch" style="background:#D99B52;"></span>Person / Org</span>
+              <span><span class="xray-swatch" style="background:#5CA8A6;"></span>Project / System</span>
+              <span><span class="xray-swatch" style="background:#5FA777;"></span>SKU / Order / Asset</span>
+              <span><span class="xray-swatch" style="background:#8B93D8;"></span>Other</span>
+            </div>
+          </div>
+
+          <aside id="brief-panel" class="panel brief-panel">
+            <div class="panel-title">
+              <span id="brief-title">Living Brief</span>
+              <span id="brief-meta" class="badge">Select node</span>
+            </div>
+            <div id="brief-body"><div class="empty-state">Select a node in the graph to inspect its Living Brief, scalar facts, relations, and open loops.</div></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- VIEW 5: CURATION INBOX -->
+      <section id="view-curation" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Curation Inbox</h1>
+            <p class="view-sub">Review candidate lessons, similar-lesson merge proposals, quarantined fact conflicts, entity merges, and stale rules.</p>
+          </div>
+          <button id="curation-refresh" class="btn btn-sm" type="button">Refresh Queue</button>
+        </div>
+
+        <div class="tab-row">
+          <button class="tab-pill active cur-tab" data-tab="candidates" type="button">Candidate Lessons <span id="cur-cnt-candidates" class="num">0</span></button>
+          <button class="tab-pill cur-tab" data-tab="lesson_merges" type="button">Lesson Merges <span id="cur-cnt-lmerge" class="num">0</span></button>
+          <button class="tab-pill cur-tab" data-tab="fact_proposals" type="button">Fact Proposals <span id="cur-cnt-fprop" class="num">0</span></button>
+          <button class="tab-pill cur-tab" data-tab="entity_merges" type="button">Entity Merges <span id="cur-cnt-emerge" class="num">0</span></button>
+          <button class="tab-pill cur-tab" data-tab="stale" type="button">Stale Lessons <span id="cur-cnt-stale" class="num">0</span></button>
+        </div>
+
+        <div id="curation-list" class="item-list"></div>
+      </section>
+
+      <!-- VIEW 6: RADAR -->
+      <section id="view-radar" class="view hidden">
+        <div class="view-head">
+          <div>
+            <h1>Proactive Radar</h1>
+            <p class="view-sub">Deadlines, quote TTLs, active graph contradictions, and awaiting-reply follow-ups.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--text-muted);cursor:pointer;">
+              <input id="radar-include-closed" type="checkbox" />
+              <span>Show closed</span>
+            </label>
+            <button id="radar-scan-btn" class="btn btn-primary btn-sm" type="button">Rescan Loops</button>
+          </div>
+        </div>
+
+        <div id="radar-counts" class="kpi-grid kpi-grid-5"></div>
+        <div id="radar-list" class="item-list"></div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- EPISODE DETAIL DRAWER -->
+<div id="ep-drawer-backdrop" class="drawer-backdrop hidden">
+  <aside class="drawer" role="dialog" aria-label="Episode details">
+    <div class="drawer-head">
+      <div style="display:flex;align-items:center;gap:8px;">
+        <strong id="drawer-title" class="mono">ep:0</strong>
+        <span id="drawer-badges" style="display:flex;gap:6px;"></span>
+      </div>
+      <button id="drawer-close" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
+</div>
+
+<div id="toast" class="hidden" role="status"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[c]));
+
+  const linkifyEpisodes = (txt) => esc(txt).replace(/\[ep:(\d+)\]/g, (_, id) =>
+    `<button type="button" class="ep-pill" data-ep="${id}">ep:${id}</button>`
+  );
+
+  const state = {
+    view: "overview",
+    overview: null,
+    curation: null,
+    curTab: "candidates",
+    radar: null,
+    ttData: null,
+    ttTab: "snapshot",
+    ttBounds: { minTs: 0, maxTs: 0 },
+    graph: {
+      nodes: [],
+      links: [],
+      selectedId: null,
+      hoverId: null,
+      camX: 0,
+      camY: 0,
+      zoom: 1,
+      dragNode: null,
+      panning: false,
+      lastMouse: null,
+      animId: 0
+    }
+  };
+
+  function showToast(msg, isError = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.borderColor = isError ? "var(--danger)" : "var(--border-strong)";
+    el.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
+  }
+
+  async function api(path, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
+    const headers = { ...(opts.headers || {}) };
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-Requested-With"] = "VivaMemStudio";
+      if (!headers["Content-Type"] && opts.body) headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(path, {
+      credentials: "same-origin",
+      ...opts,
+      method,
+      headers
+    });
+    if (resp.status === 401 && path !== "/api/auth/login") {
+      enterLogin();
+      throw new Error("Session expired. Please sign in again.");
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function applyTheme(theme) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", t);
+    localStorage.setItem("vivamem_studio_theme", t);
+    $("theme-toggle").textContent = t === "light" ? "Dark Theme" : "Light Theme";
+    drawGraph();
+  }
+
+  function enterLogin() {
+    $("app-shell").classList.add("hidden");
+    $("login-view").classList.remove("hidden");
+    $("login-token").focus();
+  }
+
+  function enterApp() {
+    $("login-view").classList.add("hidden");
+    $("app-shell").classList.remove("hidden");
+    loadOverview();
+    loadCuration(true);
+    loadRadar(true);
+  }
+
+  function switchView(view) {
+    state.view = view;
+    document.querySelectorAll(".view").forEach((el) => el.classList.add("hidden"));
+    const target = $(`view-${view}`);
+    if (target) target.classList.remove("hidden");
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.view === view);
+    });
+    $("sidebar").classList.remove("open");
+    $("sidebar-backdrop").classList.remove("open");
+
+    if (view === "overview") loadOverview();
+    if (view === "timetravel" && !state.ttData) loadTimeline();
+    if (view === "graph") {
+      if (!state.graph.nodes.length) loadGraph();
+      else resizeCanvasAndDraw();
+    }
+    if (view === "curation") loadCuration();
+    if (view === "radar") loadRadar();
+  }
+
+  /* -------- Episode Drawer -------- */
+  async function openEpisode(eid) {
+    const id = parseInt(eid, 10);
+    if (!id) return;
+    $("ep-drawer-backdrop").classList.remove("hidden");
+    $("drawer-title").textContent = `ep:${id}`;
+    $("drawer-badges").innerHTML = "";
+    $("drawer-body").innerHTML = `<div class="empty-state">Loading episode ${id}...</div>`;
+    try {
+      const data = await api(`/api/episodes/${id}`);
+      const ep = data.episode || {};
+      $("drawer-badges").innerHTML = [
+        `<span class="badge">${esc(ep.agent)}</span>`,
+        `<span class="badge badge-info">${esc(ep.kind)}</span>`,
+        `<span class="badge">${esc(ep.tier)}</span>`,
+        ep.source_kind ? `<span class="badge">${esc(ep.source_kind)} (t${esc(ep.trust)})</span>` : ""
+      ].join("");
+
+      const edgesHtml = (data.edges || []).length
+        ? (data.edges || []).map((e) => `
+          <div class="item-row" style="padding:8px 10px;">
+            <div class="row-meta">
+              <strong>${esc(e.source_name)}</strong>
+              <span class="badge">${esc(e.relation)}</span>
+              <span>${esc(e.value || e.target_name || "")}</span>
+              <span class="num" style="margin-left:auto;">conf ${Number(e.confidence || 0).toFixed(2)}</span>
+            </div>
+          </div>`).join("")
+        : `<div class="empty-state" style="padding:12px;">No graph facts extracted from this episode.</div>`;
+
+      const tl = data.timeline || {};
+      const adjRows = [...(tl.before || []), ...(tl.after || [])];
+      const tlHtml = adjRows.length
+        ? adjRows.map((x) => `
+          <div style="display:flex;gap:8px;align-items:baseline;margin:4px 0;font-size:12px;">
+            <button type="button" class="ep-pill" data-ep="${x.id}">ep:${x.id}</button>
+            <span class="badge">${esc(x.kind)}</span>
+            <span style="color:var(--text-muted);">${esc(x.text)}</span>
+          </div>`).join("")
+        : `<div style="font-size:12px;color:var(--text-dim);">No adjacent session context.</div>`;
+
+      $("drawer-body").innerHTML = `
+        <div class="row-meta" style="margin-bottom:10px;">
+          <span class="num">${esc(ep.ts_iso)}</span>
+          <span class="num">importance ${Number(ep.importance || 0).toFixed(2)}</span>
+          <span class="num">accesses ${esc(ep.access_count || 0)}</span>
+          ${ep.session_id ? `<span class="mono">session: ${esc(ep.session_id)}</span>` : ""}
+        </div>
+        <div class="drawer-content">${esc(ep.content)}</div>
+        <h3 style="margin:16px 0 8px 0;font-size:13px;">Extracted Facts (${(data.edges || []).length})</h3>
+        <div class="item-list">${edgesHtml}</div>
+        <h3 style="margin:16px 0 8px 0;font-size:13px;">Adjacent Timeline (${esc(tl.basis || "session")})</h3>
+        <div>${tlHtml}</div>
+      `;
+    } catch (err) {
+      $("drawer-body").innerHTML = `<div class="login-err">${esc(err.message)}</div>`;
+    }
+  }
+
+  function closeDrawer() {
+    $("ep-drawer-backdrop").classList.add("hidden");
+  }
+
+  /* -------- View 1: Overview -------- */
+  async function loadOverview() {
+    try {
+      const data = await api("/api/overview");
+      state.overview = data;
+      const st = data.stats || {};
+      const cur = data.curation_counts || {};
+      const rad = data.radar_counts || {};
+      const h = data.health || {};
+      const emb = data.embed || {};
+
+      $("schema-badge").textContent = `Studio v4 | s${st.schema_version || 9}`;
+      $("overview-subtitle").textContent = `${st.db_path || ""} (${st.db_size_kb || 0} KB) | ${data.briefs_cached || 0} cached briefs`;
+
+      const alertCount = (h.alerts || []).length;
+      const statusText = alertCount ? `${alertCount} ${alertCount === 1 ? "alert" : "alerts"}` : "ok";
+      const hp = $("health-pill");
+      hp.textContent = `Health: ${statusText}`;
+      hp.className = `badge ${alertCount === 0 ? "badge-ok" : "badge-warn"}`;
+
+      $("embed-dot").className = `dot ${emb.daemon_alive ? "ok" : (emb.enabled ? "warn" : "")}`;
+      $("embed-label").textContent = emb.daemon_alive
+        ? `Embed: online (${emb.indexed || 0})`
+        : (emb.enabled ? `Embed: fallback (${emb.indexed || 0})` : "Embed: off");
+
+      $("nav-badge-curation").textContent = String(cur.total || 0);
+      $("nav-badge-radar").textContent = String(rad.total_open || 0);
+      $("mobile-radar-pill").textContent = `${rad.total_open || 0} open`;
+
+      const kpis = [
+        { label: "Curated Episodes", val: st.episodes_curated || 0, note: `${(st.agents || []).length} ${(st.agents || []).length === 1 ? "agent" : "agents"}` },
+        { label: "Bulk Archive", val: st.episodes_bulk || 0, note: `${data.distill?.distilled || 0} distilled` },
+        { label: "Active Facts", val: st.facts_active || 0, note: `${st.facts_historical || 0} historical` },
+        { label: "Active Lessons", val: st.lessons_active || 0, note: `${cur.lesson_candidates || 0} candidate` },
+        { label: "Pending Curation", val: cur.total || 0, note: `${cur.lesson_merges || 0} ${(cur.lesson_merges || 0) === 1 ? "merge" : "merges"}, ${cur.fact_proposals || 0} ${(cur.fact_proposals || 0) === 1 ? "prop" : "props"}` },
+        { label: "Open Radar Loops", val: rad.total_open || 0, note: `${rad.overdue || 0} overdue, ${rad.contradictions || 0} ${(rad.contradictions || 0) === 1 ? "conflict" : "conflicts"}` }
+      ];
+      $("kpi-grid").innerHTML = kpis.map((k) => `
+        <div class="kpi-cell">
+          <div class="kpi-label">${esc(k.label)}</div>
+          <div class="kpi-val">${Number(k.val).toLocaleString()}</div>
+          <div class="kpi-note">${esc(k.note)}</div>
+        </div>
+      `).join("");
+
+      const eps = data.recent_episodes || [];
+      $("recent-episodes-body").innerHTML = eps.length
+        ? eps.map((e) => `
+          <tr class="clickable" data-ep="${e.id}">
+            <td class="mono num">#${e.id}</td>
+            <td><span class="badge">${esc(e.agent)}</span></td>
+            <td><span class="badge badge-info">${esc(e.kind)}</span></td>
+            <td>${esc(e.preview)}</td>
+            <td class="num" style="white-space:nowrap;color:var(--text-muted);">${esc((e.ts_iso || "").slice(5))}</td>
+          </tr>
+        `).join("")
+        : `<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">No curated episodes recorded yet.</td></tr>`;
+
+      const tel = data.recall_telemetry || {};
+      const rCalls = st.recall_calls || 0;
+      $("avg-recall-badge").textContent = `Avg ${tel.avg_ms || 0} ms (${rCalls} ${rCalls === 1 ? "call" : "calls"})`;
+      $("hygiene-summary").innerHTML = [
+        `<span class="badge">Noise skipped: ${data.distill?.noise_skipped || 0}</span>`,
+        `<span class="badge">Pending embed: ${emb.pending || 0}</span>`,
+        `<span class="badge ${(h.writes_unknown_agent || 0) > 0 ? "badge-warn" : "badge-ok"}">Unknown writes: ${h.writes_unknown_agent || 0}</span>`,
+        `<span class="badge">Stale lessons: ${cur.stale_lessons || 0}</span>`
+      ].join("");
+
+      const logs = tel.recent || [];
+      $("recall-telemetry-body").innerHTML = logs.length
+        ? logs.map((r) => `
+          <tr>
+            <td>${esc(r.query)}</td>
+            <td><span class="badge">${esc(r.mode || "or")}</span></td>
+            <td class="num">${esc(r.hits)}/${esc(r.k)}</td>
+            <td class="num">${esc(r.ms)} ms</td>
+          </tr>
+        `).join("")
+        : `<tr><td colspan="4" style="color:var(--text-muted);text-align:center;">No recall calls logged yet.</td></tr>`;
+
+      // Seed dynamic domain-neutral sample query if simulator preset lacks prompt
+      const sampleBtn = $("sim-preset-entity");
+      if (sampleBtn && !sampleBtn.dataset.prompt && eps.length) {
+        const words = String(eps[0].preview || "").split(/\s+/).filter((w) => w.length >= 4).slice(0, 3);
+        if (words.length) {
+          sampleBtn.dataset.prompt = words.join(" ");
+        }
+      }
+    } catch (err) {
+      showToast(`Overview load error: ${err.message}`, true);
+    }
+  }
+
+  async function runAutoRecallSim() {
+    const prompt = $("sim-prompt").value;
+    const agent = $("sim-agent").value;
+    const out = $("sim-result");
+    out.classList.remove("hidden");
+    out.innerHTML = `<div style="color:var(--text-muted);font-size:12px;">Evaluating auto-recall gate...</div>`;
+    try {
+      const res = await api("/api/auto-recall/preview", {
+        method: "POST",
+        body: JSON.stringify({ prompt, agent, max_chars: 1100 })
+      });
+      const inj = !!res.injected;
+      out.innerHTML = `
+        <div class="row-meta" style="margin-bottom:0;">
+          <span class="badge ${inj ? "badge-ok" : "badge-warn"}">${inj ? "INJECTED" : "0 TOKENS / SKIPPED"}</span>
+          <span class="badge">${esc(res.reason || "ok")}</span>
+          <span class="badge num">${esc(res.latency_ms)} ms</span>
+          <span class="num" style="margin-left:auto;color:var(--text-muted);">
+            ${(res.facts || []).length} facts | ${(res.lessons || []).length} lessons | ${(res.briefs || []).length} briefs | ${(res.loops || []).length} loops
+          </span>
+        </div>
+        ${inj ? `<pre class="sim-pre">${esc(res.text)}</pre>` : ""}
+      `;
+    } catch (err) {
+      out.innerHTML = `<div class="login-err">${esc(err.message)}</div>`;
+    }
+  }
+
+  /* -------- View 2: Search & X-Ray -------- */
+  async function runSearch(ev) {
+    if (ev) ev.preventDefault();
+    const q = $("recall-q").value.trim();
+    if (!q) {
+      $("recall-results").innerHTML = `<div class="empty-state">Enter a search query first.</div>`;
+      return;
+    }
+    const params = new URLSearchParams({
+      q,
+      k: $("recall-k").value || "12",
+      tier: $("recall-tier").value || "curated",
+      kind: $("recall-kind").value || "",
+      agent: $("recall-agent").value.trim(),
+      since_days: $("recall-since").value.trim()
+    });
+    $("recall-results").innerHTML = `<div class="empty-state">Searching across lexical, recency, entity, and semantic branches...</div>`;
+    try {
+      const data = await api(`/api/recall?${params.toString()}`);
+      const meta = $("recall-meta-strip");
+      meta.classList.remove("hidden");
+      const confBadge = data.confidence === "alta" ? "badge-ok" : (data.confidence === "media" ? "badge-warn" : "badge-danger");
+      meta.innerHTML = `
+        <span class="badge ${confBadge}">Confidence: ${esc(data.confidence)}</span>
+        <span class="badge num">Max coverage: ${Math.round((data.coverage || 0) * 100)}%</span>
+        <span class="badge num">Latency: ${esc(data.ms)} ms</span>
+        <span class="badge num">${(data.results || []).length} hits</span>
+      `;
+
+      const ctxBand = $("recall-context-band");
+      const hasCtx = (data.facts || []).length || (data.lessons || []).length || data.brief;
+      if (hasCtx) {
+        ctxBand.classList.remove("hidden");
+        const factsHtml = (data.facts || []).map((f) =>
+          `<div style="font-size:12.5px;margin:4px 0;"><strong>${esc(f.subject)}</strong> ${esc(f.relation)} <code>${esc(f.object)}</code>${f.source_episode_id ? ` <button type="button" class="ep-pill" data-ep="${f.source_episode_id}">ep:${f.source_episode_id}</button>` : ""}</div>`
+        ).join("") || `<div style="font-size:12px;color:var(--text-dim);">No active matching facts.</div>`;
+
+        const lessonsHtml = (data.lessons || []).map((l) =>
+          `<div style="font-size:12.5px;margin:5px 0;"><span class="badge">${esc(l.scope)}</span> ${esc(l.lesson)}</div>`
+        ).join("") || `<div style="font-size:12px;color:var(--text-dim);">No matching active lessons.</div>`;
+
+        ctxBand.innerHTML = `
+          <div class="panel">
+            <div class="panel-title"><span>Relevant Graph Facts</span><span class="badge num">${(data.facts || []).length}</span></div>
+            ${factsHtml}
+            ${data.brief ? `<div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);"><strong>Entity Brief: ${esc(data.brief.name)}</strong><div class="brief-line">${linkifyEpisodes(String(data.brief.brief_md || "").slice(0, 320))}</div></div>` : ""}
+          </div>
+          <div class="panel">
+            <div class="panel-title"><span>Applicable Lessons</span><span class="badge num">${(data.lessons || []).length}</span></div>
+            ${lessonsHtml}
+          </div>
+        `;
+      } else {
+        ctxBand.classList.add("hidden");
+      }
+
+      const rows = data.results || [];
+      $("recall-results").innerHTML = rows.length
+        ? rows.map((r) => {
+          const sh = r.xray?.shares || {};
+          const rk = r.xray?.ranks || {};
+          const fmtRank = (k) => rk[k] ? `#${rk[k]}` : "--";
+          return `
+            <article class="item-row interactive" data-ep="${r.id}">
+              <div class="row-meta">
+                <button type="button" class="ep-pill" data-ep="${r.id}">ep:${r.id}</button>
+                <span class="badge">${esc(r.agent)}</span>
+                <span class="badge badge-info">${esc(r.kind)}</span>
+                ${r.source_kind ? `<span class="badge">${esc(r.source_kind)}</span>` : ""}
+                <span class="num" style="margin-left:auto;">cov ${Math.round((r.coverage || 0) * 100)}% | RRF ${Number(r.score || 0).toFixed(4)} | ${esc(r.ts_iso)}</span>
+              </div>
+              <div style="font-size:13px;line-height:1.5;">${esc(r.preview)}</div>
+              <div class="xray-wrap">
+                <div class="xray-bar" title="Branch shares: Lexical ${sh.lexical || 0}%, Recency ${sh.recency || 0}%, Entity ${sh.entity || 0}%, Semantic ${sh.semantic || 0}%">
+                  <div class="xray-seg-lex" style="width:${sh.lexical || 0}%"></div>
+                  <div class="xray-seg-rec" style="width:${sh.recency || 0}%"></div>
+                  <div class="xray-seg-ent" style="width:${sh.entity || 0}%"></div>
+                  <div class="xray-seg-sem" style="width:${sh.semantic || 0}%"></div>
+                </div>
+                <div class="xray-legend">
+                  <span><span class="xray-swatch" style="background:var(--accent);"></span>Lexical ${fmtRank("lexical")} (${sh.lexical || 0}%)</span>
+                  <span><span class="xray-swatch" style="background:var(--info);"></span>Recency ${fmtRank("recency")} (${sh.recency || 0}%)</span>
+                  <span><span class="xray-swatch" style="background:var(--ok);"></span>Entity ${fmtRank("entity")} (${sh.entity || 0}%)</span>
+                  <span><span class="xray-swatch" style="background:var(--sem);"></span>Semantic ${fmtRank("semantic")} (${sh.semantic || 0}%)</span>
+                </div>
+              </div>
+            </article>
+          `;
+        }).join("")
+        : `<div class="empty-state">No episodes matched those query filters. Try clearing agent/kind filters or broadening terms.</div>`;
+    } catch (err) {
+      $("recall-results").innerHTML = `<div class="login-err">${esc(err.message)}</div>`;
+    }
+  }
+
+  /* -------- View 3: Time Travel -------- */
+  function tsToIsoDate(ts) {
+    const d = new Date(ts * 1000);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function bindSliderToDate(sliderEl, dateEl, readoutEl) {
+    const { minTs, maxTs } = state.ttBounds;
+    if (!maxTs || maxTs <= minTs) return;
+    const pct = Number(sliderEl.value) / 100;
+    if (pct >= 0.999) {
+      dateEl.value = "";
+      readoutEl.textContent = "Now";
+    } else {
+      const ts = minTs + pct * (maxTs - minTs);
+      const iso = tsToIsoDate(ts);
+      dateEl.value = iso;
+      readoutEl.textContent = iso;
+    }
+  }
+
+  async function loadTimeline() {
+    const vDate = $("tt-valid-date").value.trim();
+    const kDate = $("tt-known-date").value.trim();
+    const ent = $("tt-entity").value.trim();
+    const params = new URLSearchParams();
+    if (vDate) params.set("valid_at", vDate);
+    if (kDate) params.set("known_at", kDate);
+    if (ent) params.set("entity", ent);
+
+    try {
+      const data = await api(`/api/timeline?${params.toString()}`);
+      state.ttData = data;
+      if (data.bounds) {
+        state.ttBounds = { minTs: data.bounds.min_ts, maxTs: data.bounds.max_ts };
+        const span = Math.max(1, data.bounds.max_ts - data.bounds.min_ts);
+        if (!vDate) { $("tt-valid-slider").value = "100"; $("tt-valid-readout").textContent = "Now"; }
+        else { $("tt-valid-readout").textContent = vDate; $("tt-valid-slider").value = String(Math.round(((data.valid_at - data.bounds.min_ts) / span) * 100)); }
+        if (!kDate) { $("tt-known-slider").value = "100"; $("tt-known-readout").textContent = "Now"; }
+        else { $("tt-known-readout").textContent = kDate; $("tt-known-slider").value = String(Math.round(((data.known_at - data.bounds.min_ts) / span) * 100)); }
+      }
+
+      const sum = data.summary || {};
+      $("tt-delta-badges").innerHTML = `
+        <span class="badge num">${sum.snapshot_count || 0} in snapshot</span>
+        <span class="badge num">${sum.current_count || 0} active now</span>
+        <span class="badge badge-ok num">+${sum.added_since || 0} added since</span>
+        <span class="badge badge-warn num">${sum.closed_since || 0} closed since</span>
+      `;
+      renderTimelineTable();
+    } catch (err) {
+      showToast(`Timeline error: ${err.message}`, true);
+    }
+  }
+
+  function renderTimelineTable() {
+    const data = state.ttData || {};
+    const list = state.ttTab === "added"
+      ? (data.added_since_facts || [])
+      : (state.ttTab === "closed" ? (data.closed_since_facts || []) : (data.facts || []));
+    $("tt-table-body").innerHTML = list.length
+      ? list.map((f) => `
+        <tr>
+          <td><strong>${esc(f.source_name || f.source_id)}</strong></td>
+          <td><span class="badge">${esc(f.relation)}</span></td>
+          <td>${esc(f.value || f.target_name || "")}</td>
+          <td class="num" style="white-space:nowrap;">${esc((f.valid_at_iso || "").slice(0, 10))}</td>
+          <td class="num" style="white-space:nowrap;">${esc((f.created_at_iso || "").slice(0, 10))}</td>
+          <td>${f.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${f.source_episode_id}">ep:${f.source_episode_id}</button>` : `<span class="badge">${esc(f.provenance_kind || "fact")}</span>`}</td>
+        </tr>
+      `).join("")
+      : `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">No facts in this temporal slice.</td></tr>`;
+  }
+
+  /* -------- View 4: Graph & Living Briefs -------- */
+  function nodeColor(type) {
+    const t = String(type || "").toLowerCase();
+    if (/person|client|user|contact|team|org|company|vendor|partner/.test(t)) return "#D99B52";
+    if (/project|system|service|tool|app|repo|platform|server/.test(t)) return "#5CA8A6";
+    if (/sku|order|product|asset|invoice|doc|contract/.test(t)) return "#5FA777";
+    return "#8B93D8";
+  }
+
+  async function loadGraph(query = "") {
+    const q = (query || $("graph-q").value || "").trim();
+    const hops = $("graph-hops").value || "2";
+    const params = new URLSearchParams({ hops, limit: "65" });
+    if (q) params.set("q", q);
+    try {
+      const data = await api(`/api/graph?${params.toString()}`);
+      const dl = $("graph-entities-datalist");
+      dl.innerHTML = (data.top_entities || []).map((e) => `<option value="${esc(e.name)}"></option>`).join("");
+
+      const rawNodes = data.nodes || [];
+      const nCount = Math.max(1, rawNodes.length);
+      const nodes = rawNodes.map((n, idx) => {
+        const angle = (idx / nCount) * Math.PI * 2;
+        const rad = n.id === data.center ? 0 : 90 + (idx % 4) * 48;
+        return {
+          ...n,
+          x: Math.cos(angle) * rad,
+          y: Math.sin(angle) * rad,
+          vx: 0,
+          vy: 0,
+          r: Math.min(20, 7 + Math.sqrt((n.degree || 0) + (n.fact_count || 0) * 0.4) * 2.1)
+        };
+      });
+      state.graph.nodes = nodes;
+      state.graph.links = (data.links || []).map((l) => ({ ...l }));
+      state.graph.selectedId = data.center || (nodes[0]?.id ?? null);
+      state.graph.camX = 0;
+      state.graph.camY = 0;
+      state.graph.zoom = 1;
+
+      if (data.center_brief) {
+        renderBriefPayload({ brief: data.center_brief, entity: { id: data.center_brief.entity_id, name: data.center_brief.name, type: data.center_brief.type }, scalar_facts: [], relations: [], open_loops: [] });
+        if (state.graph.selectedId) loadBrief(state.graph.selectedId);
+      } else if (state.graph.selectedId) {
+        loadBrief(state.graph.selectedId);
+      }
+      runGraphLayout();
+    } catch (err) {
+      showToast(`Graph load error: ${err.message}`, true);
+    }
+  }
+
+  async function loadBrief(entityIdOrName) {
+    if (!entityIdOrName) return;
+    $("brief-body").innerHTML = `<div class="empty-state">Loading brief...</div>`;
+    try {
+      const data = await api(`/api/briefs/${encodeURIComponent(String(entityIdOrName))}`);
+      renderBriefPayload(data);
+    } catch (err) {
+      $("brief-body").innerHTML = `<div class="login-err">${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderBriefPayload(data) {
+    const b = data.brief || {};
+    const ent = data.entity || {};
+    $("brief-title").textContent = ent.name || b.name || "Living Brief";
+    const fc = b.fact_count || 0;
+    const rc = b.rel_count || 0;
+    $("brief-meta").textContent = `${ent.type || b.type || "entity"} | ${fc} ${fc === 1 ? "fact" : "facts"}, ${rc} ${rc === 1 ? "rel" : "rels"}`;
+
+    const lines = String(b.brief_md || "").split("\n").filter((l) => l.trim());
+    const briefHtml = lines.map((l) => `<div class="brief-line">${linkifyEpisodes(l)}</div>`).join("");
+
+    const relHtml = (data.relations || []).map((r) => {
+      const otherName = r.source_id === ent.id ? r.target_name : r.source_name;
+      const otherId = r.source_id === ent.id ? r.target_id : r.source_id;
+      return `
+        <div style="display:flex;align-items:center;gap:6px;margin:5px 0;font-size:12px;">
+          <span class="badge">${esc(r.relation)}</span>
+          <button type="button" class="btn btn-sm graph-jump" data-entity="${esc(otherId)}" style="height:24px;padding:0 8px;">${esc(otherName)}</button>
+          ${r.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${r.source_episode_id}">ep:${r.source_episode_id}</button>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    const factsHtml = (data.scalar_facts || []).slice(0, 12).map((f) => `
+      <div style="font-size:12px;margin:4px 0;">
+        <span class="badge">${esc(f.relation)}</span> ${esc(f.value)}
+        ${f.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${f.source_episode_id}">ep:${f.source_episode_id}</button>` : ""}
+      </div>
+    `).join("");
+
+    const loopsHtml = (data.open_loops || []).map((lp) => `
+      <div style="font-size:12px;margin:4px 0;">
+        <span class="badge badge-warn">${esc(lp.kind)}</span> ${esc(lp.title)}
+      </div>
+    `).join("");
+
+    $("brief-body").innerHTML = `
+      <div>${briefHtml || `<div style="color:var(--text-muted);font-size:12.5px;">No synthesized lines yet.</div>`}</div>
+      ${relHtml ? `<h4 style="margin:14px 0 6px 0;font-size:12px;color:var(--text-muted);">Connected Entities</h4>${relHtml}` : ""}
+      ${factsHtml ? `<h4 style="margin:14px 0 6px 0;font-size:12px;color:var(--text-muted);">Active Claims</h4>${factsHtml}` : ""}
+      ${loopsHtml ? `<h4 style="margin:14px 0 6px 0;font-size:12px;color:var(--text-muted);">Open Radar Loops</h4>${loopsHtml}` : ""}
+    `;
+  }
+
+  function runGraphLayout() {
+    cancelAnimationFrame(state.graph.animId);
+    const { nodes, links } = state.graph;
+    if (!nodes.length) { resizeCanvasAndDraw(); return; }
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    let step = 0;
+
+    function tick() {
+      const kRepel = 2600;
+      const kSpring = 0.045;
+      const targetLen = 115;
+      for (let i = 0; i < nodes.length; i++) {
+        const a = nodes[i];
+        a.vx *= 0.82;
+        a.vy *= 0.82;
+        a.vx += -a.x * 0.012;
+        a.vy += -a.y * 0.012;
+        for (let j = i + 1; j < nodes.length; j++) {
+          const b = nodes[j];
+          const dx = a.x - b.x || 0.5;
+          const dy = a.y - b.y || 0.5;
+          const d2 = Math.max(80, dx * dx + dy * dy);
+          const f = kRepel / d2;
+          const dist = Math.sqrt(d2);
+          const fx = (dx / dist) * f;
+          const fy = (dy / dist) * f;
+          a.vx += fx; a.vy += fy;
+          b.vx -= fx; b.vy -= fy;
+        }
+      }
+      for (const l of links) {
+        const s = byId.get(l.source);
+        const t = byId.get(l.target);
+        if (!s || !t) continue;
+        const dx = t.x - s.x;
+        const dy = t.y - s.y;
+        const dist = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        const f = (dist - targetLen) * kSpring;
+        const fx = (dx / dist) * f;
+        const fy = (dy / dist) * f;
+        s.vx += fx; s.vy += fy;
+        t.vx -= fx; t.vy -= fy;
+      }
+      for (const n of nodes) {
+        if (state.graph.dragNode && state.graph.dragNode.id === n.id) continue;
+        n.x += Math.max(-14, Math.min(14, n.vx));
+        n.y += Math.max(-14, Math.min(14, n.vy));
+      }
+      resizeCanvasAndDraw();
+      step += 1;
+      if (step < 110) state.graph.animId = requestAnimationFrame(tick);
+    }
+    state.graph.animId = requestAnimationFrame(tick);
+  }
+
+  function resizeCanvasAndDraw() {
+    const wrap = $("graph-canvas-wrap");
+    const canvas = $("graph-canvas");
+    if (!wrap || !canvas || state.view !== "graph") return;
+    const rect = wrap.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(200, Math.floor(rect.width));
+    const h = Math.max(200, Math.floor(rect.height));
+    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+    }
+    drawGraph();
+  }
+
+  function drawGraph() {
+    const canvas = $("graph-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.width / dpr;
+    const h = canvas.height / dpr;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    const cs = getComputedStyle(document.documentElement);
+    const textCol = cs.getPropertyValue("--text").trim() || "#F4EFEA";
+    const mutedCol = cs.getPropertyValue("--text-dim").trim() || "#7C736A";
+    const borderCol = cs.getPropertyValue("--border-strong").trim() || "#413B35";
+
+    const { nodes, links, camX, camY, zoom, selectedId, hoverId } = state.graph;
+    if (!nodes.length) {
+      ctx.fillStyle = mutedCol;
+      ctx.font = "13px -apple-system, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("No graph nodes to display.", w / 2, h / 2);
+      ctx.restore();
+      return;
+    }
+
+    ctx.translate(w / 2 + camX, h / 2 + camY);
+    ctx.scale(zoom, zoom);
+
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    ctx.lineWidth = 1 / zoom;
+    for (const l of links) {
+      const s = byId.get(l.source);
+      const t = byId.get(l.target);
+      if (!s || !t) continue;
+      const hi = selectedId && (s.id === selectedId || t.id === selectedId);
+      ctx.strokeStyle = hi ? "#D99B52" : borderCol;
+      ctx.globalAlpha = hi ? 0.85 : 0.45;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y);
+      ctx.lineTo(t.x, t.y);
+      ctx.stroke();
+      if (zoom > 0.7 && hi) {
+        ctx.globalAlpha = 0.85;
+        ctx.fillStyle = mutedCol;
+        ctx.font = `${Math.max(9, 10 / zoom)}px -apple-system, sans-serif`;
+        ctx.textAlign = "center";
+        ctx.fillText(l.relation, (s.x + t.x) / 2, (s.y + t.y) / 2 - 4);
+      }
+    }
+
+    ctx.globalAlpha = 1;
+    for (const n of nodes) {
+      const sel = n.id === selectedId;
+      const hov = n.id === hoverId;
+      ctx.fillStyle = nodeColor(n.type);
+      ctx.beginPath();
+      ctx.arc(n.x, n.y, n.r + (sel ? 2.5 : 0), 0, Math.PI * 2);
+      ctx.fill();
+      if (sel || hov) {
+        ctx.strokeStyle = textCol;
+        ctx.lineWidth = 2 / zoom;
+        ctx.stroke();
+      }
+      ctx.fillStyle = textCol;
+      ctx.font = `${sel ? "600 " : ""}${Math.max(10, 11.5 / zoom)}px -apple-system, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.fillText(String(n.name || "").slice(0, 26), n.x, n.y + n.r + 13 / zoom);
+    }
+    ctx.restore();
+  }
+
+  function canvasToWorld(clientX, clientY) {
+    const canvas = $("graph-canvas");
+    const rect = canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      x: (sx - rect.width / 2 - state.graph.camX) / state.graph.zoom,
+      y: (sy - rect.height / 2 - state.graph.camY) / state.graph.zoom
+    };
+  }
+
+  function findNodeAt(wx, wy) {
+    for (let i = state.graph.nodes.length - 1; i >= 0; i--) {
+      const n = state.graph.nodes[i];
+      const dx = n.x - wx;
+      const dy = n.y - wy;
+      if (dx * dx + dy * dy <= (n.r + 6) * (n.r + 6)) return n;
+    }
+    return null;
+  }
+
+  /* -------- View 5: Curation -------- */
+  async function loadCuration(quiet = false) {
+    try {
+      const data = await api("/api/curation");
+      state.curation = data;
+      const cCnt = (data.candidates || []).length;
+      const lmCnt = (data.lesson_merges || []).length;
+      const fpCnt = (data.fact_proposals || []).length;
+      const emCnt = (data.entity_merges || []).length;
+      const stCnt = (data.stale_lessons || []).length;
+
+      $("cur-cnt-candidates").textContent = String(cCnt);
+      $("cur-cnt-lmerge").textContent = String(lmCnt);
+      $("cur-cnt-fprop").textContent = String(fpCnt);
+      $("cur-cnt-emerge").textContent = String(emCnt);
+      $("cur-cnt-stale").textContent = String(stCnt);
+      $("nav-badge-curation").textContent = String(cCnt + lmCnt + fpCnt + emCnt);
+      if (!quiet || state.view === "curation") renderCurationList();
+    } catch (err) {
+      if (!quiet) showToast(`Curation error: ${err.message}`, true);
+    }
+  }
+
+  function renderCurationList() {
+    const d = state.curation || {};
+    const wrap = $("curation-list");
+    const tab = state.curTab;
+
+    if (tab === "candidates") {
+      const rows = d.candidates || [];
+      wrap.innerHTML = rows.length ? rows.map((c) => `
+        <div class="item-row">
+          <div class="row-meta">
+            <span class="badge">${esc(c.scope)}</span>
+            <span class="badge ${c.score >= 0.7 ? "badge-ok" : "badge-warn"} num">quality ${(c.score * 100).toFixed(0)}%</span>
+            <span class="num">dup ${Math.round((c.max_similarity_existing || 0) * 100)}%</span>
+            ${c.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${c.source_episode_id}">ep:${c.source_episode_id}</button>` : ""}
+            <span class="num" style="margin-left:auto;">${esc(c.ts_iso || "")}</span>
+          </div>
+          <div style="font-size:13px;">${esc(c.lesson)}</div>
+          <div class="action-row">
+            <button type="button" class="btn btn-ok btn-sm cur-act" data-kind="candidate" data-id="${c.id}" data-dec="promote">Promote</button>
+            <button type="button" class="btn btn-danger btn-sm cur-act" data-kind="candidate" data-id="${c.id}" data-dec="retire">Retire</button>
+          </div>
+        </div>
+      `).join("") : `<div class="empty-state">No candidate lessons awaiting review.</div>`;
+      return;
+    }
+
+    if (tab === "lesson_merges") {
+      const rows = d.lesson_merges || [];
+      wrap.innerHTML = rows.length ? rows.map((m) => `
+        <div class="item-row">
+          <div class="row-meta">
+            <span class="badge">${esc(m.scope_norm)}</span>
+            <span class="badge badge-info num">sim ${Math.round((m.similarity || 0) * 100)}%</span>
+            <span class="num">merge #${m.id}</span>
+          </div>
+          <div class="diff-grid">
+            <div class="diff-box">
+              <div class="diff-label">Survivor (L${m.survivor_id})</div>
+              <div>${esc(m.merged_lesson)}</div>
+            </div>
+            <div class="diff-box">
+              <div class="diff-label">Duplicates to Retire (${(m.merged_lessons || []).length})</div>
+              ${(m.merged_lessons || []).map((ml) => `<div style="margin-bottom:5px;"><code>L${ml.id}</code> ${esc(ml.lesson)}</div>`).join("")}
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-ok btn-sm cur-act" data-kind="lmerge" data-id="${m.id}" data-dec="accept">Accept Merge</button>
+            <button type="button" class="btn btn-danger btn-sm cur-act" data-kind="lmerge" data-id="${m.id}" data-dec="reject">Reject</button>
+          </div>
+        </div>
+      `).join("") : `<div class="empty-state">No pending lesson merge clusters.</div>`;
+      return;
+    }
+
+    if (tab === "fact_proposals") {
+      const rows = d.fact_proposals || [];
+      wrap.innerHTML = rows.length ? rows.map((p) => `
+        <div class="item-row">
+          <div class="row-meta">
+            <strong>${esc(p.source)}</strong>
+            <span class="badge">${esc(p.relation)}</span>
+            <span class="badge badge-warn num">conf ${Number(p.confidence || 0).toFixed(2)}</span>
+            ${p.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${p.source_episode_id}">ep:${p.source_episode_id}</button>` : ""}
+          </div>
+          <div class="diff-grid">
+            <div class="diff-box">
+              <div class="diff-label">Current Active Claim</div>
+              <div>${p.existing_fact ? esc(p.existing_fact.value || p.existing_fact.fact) : "No direct slot conflict found"}</div>
+            </div>
+            <div class="diff-box">
+              <div class="diff-label">Proposed Claim</div>
+              <div>${esc(p.value || p.target || "")}</div>
+              ${p.reason ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-muted);">${esc(p.reason)}</div>` : ""}
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-ok btn-sm cur-act" data-kind="fprop" data-id="${p.id}" data-dec="accept">Accept Proposal</button>
+            <button type="button" class="btn btn-danger btn-sm cur-act" data-kind="fprop" data-id="${p.id}" data-dec="reject">Reject</button>
+          </div>
+        </div>
+      `).join("") : `<div class="empty-state">Quarantine queue is empty. No conflicting LLM proposals.</div>`;
+      return;
+    }
+
+    if (tab === "entity_merges") {
+      const rows = d.entity_merges || [];
+      wrap.innerHTML = rows.length ? rows.map((em) => `
+        <div class="item-row">
+          <div class="row-meta">
+            <span class="badge badge-info num">score ${Number(em.score || 0).toFixed(2)}</span>
+            <span class="badge">${esc(em.reason || "similarity")}</span>
+          </div>
+          <div class="diff-grid">
+            <div class="diff-box">
+              <div class="diff-label">Entity A (${esc(em.type_a || "entity")})</div>
+              <strong>${esc(em.name_a)}</strong> <span class="num" style="color:var(--text-muted);">(${em.edges_a || 0} edges)</span>
+            </div>
+            <div class="diff-box">
+              <div class="diff-label">Entity B (${esc(em.type_b || "entity")})</div>
+              <strong>${esc(em.name_b)}</strong> <span class="num" style="color:var(--text-muted);">(${em.edges_b || 0} edges)</span>
+            </div>
+          </div>
+          <div class="action-row">
+            <button type="button" class="btn btn-ok btn-sm cur-act" data-kind="emerge" data-id="${em.id}" data-dec="accept">Accept Merge</button>
+            <button type="button" class="btn btn-sm cur-act" data-kind="emerge" data-id="${em.id}" data-dec="reject">Reject</button>
+            <button type="button" class="btn btn-danger btn-sm cur-act" data-kind="emerge" data-id="${em.id}" data-dec="distinct">Mark Distinct</button>
+          </div>
+        </div>
+      `).join("") : `<div class="empty-state">No entity merges queued.</div>`;
+      return;
+    }
+
+    const rows = d.stale_lessons || [];
+    wrap.innerHTML = rows.length ? rows.map((s) => `
+      <div class="item-row">
+        <div class="row-meta">
+          <span class="badge">${esc(s.scope)}</span>
+          <span class="badge badge-warn num">shown ${s.shown_count} | used 0</span>
+          <span class="num">${esc(s.age_days)} days old</span>
+        </div>
+        <div>${esc(s.lesson)}</div>
+        <div class="action-row">
+          <button type="button" class="btn btn-danger btn-sm cur-act" data-kind="candidate" data-id="${s.id}" data-dec="retire">Retire Stale</button>
+        </div>
+      </div>
+    `).join("") : `<div class="empty-state">No stale high-exposure zero-use lessons found.</div>`;
+  }
+
+  async function handleCurationAction(btn) {
+    const kind = btn.dataset.kind;
+    const id = btn.dataset.id;
+    const dec = btn.dataset.dec;
+    btn.disabled = true;
+    try {
+      const endpointMap = {
+        candidate: `/api/curation/lesson-candidate/${id}`,
+        lmerge: `/api/curation/lesson-merge/${id}`,
+        fprop: `/api/curation/fact-proposal/${id}`,
+        emerge: `/api/curation/entity-merge/${id}`
+      };
+      await api(endpointMap[kind], {
+        method: "POST",
+        body: JSON.stringify({ decision: dec, agent: "studio" })
+      });
+      showToast(`Action '${dec}' applied.`);
+      await loadCuration(false);
+      await loadOverview();
+    } catch (err) {
+      btn.disabled = false;
+      showToast(`Action failed: ${err.message}`, true);
+    }
+  }
+
+  /* -------- View 6: Radar -------- */
+  async function loadRadar(quiet = false) {
+    const inc = $("radar-include-closed").checked ? "1" : "0";
+    try {
+      const data = await api(`/api/radar?include_closed=${inc}&limit=120`);
+      state.radar = data;
+      const c = data.counts || {};
+      $("nav-badge-radar").textContent = String(c.total_open || 0);
+      $("mobile-radar-pill").textContent = `${c.total_open || 0} open`;
+      if (!quiet || state.view === "radar") renderRadar();
+    } catch (err) {
+      if (!quiet) showToast(`Radar error: ${err.message}`, true);
+    }
+  }
+
+  function renderRadar() {
+    const data = state.radar || {};
+    const c = data.counts || {};
+    const summary = [
+      { label: "Overdue", val: c.overdue || 0 },
+      { label: "Due Soon (7d)", val: c.due_soon || 0 },
+      { label: "Contradictions", val: c.contradictions || 0 },
+      { label: "Follow-ups", val: c.followups || 0 },
+      { label: "Total Open", val: c.total_open || 0 }
+    ];
+    $("radar-counts").innerHTML = summary.map((s) => `
+      <div class="kpi-cell">
+        <div class="kpi-label">${esc(s.label)}</div>
+        <div class="kpi-val">${Number(s.val).toLocaleString()}</div>
+      </div>
+    `).join("");
+
+    const items = data.items || [];
+    $("radar-list").innerHTML = items.length ? items.map((it) => {
+      const tagClass = it.overdue ? "badge-danger" : (it.kind === "contradiction" ? "badge-warn" : (it.status !== "open" ? "badge-ok" : "badge-info"));
+      const label = it.overdue ? "OVERDUE" : (it.due_date ? it.due_date.slice(0, 10) : it.kind);
+      return `
+        <div class="item-row">
+          <div class="row-meta">
+            <span class="badge ${tagClass}">${esc(label)}</span>
+            <span class="badge">${esc(it.kind)}</span>
+            ${it.entity_name ? `<strong>${esc(it.entity_name)}</strong>` : ""}
+            ${it.source_episode_id ? `<button type="button" class="ep-pill" data-ep="${it.source_episode_id}">ep:${it.source_episode_id}</button>` : ""}
+            <span class="badge" style="margin-left:auto;">${esc(it.status)}</span>
+          </div>
+          <div style="font-size:13px;">${esc(it.title)}</div>
+          ${it.status === "open" ? `
+            <div class="action-row">
+              <button type="button" class="btn btn-ok btn-sm radar-close" data-id="${it.id}" data-st="done">Mark Done</button>
+              <button type="button" class="btn btn-sm radar-close" data-id="${it.id}" data-st="dismissed">Dismiss</button>
+            </div>
+          ` : `<div style="margin-top:6px;font-size:12px;color:var(--text-dim);">Closed: ${esc(it.close_reason || it.status)}</div>`}
+        </div>
+      `;
+    }).join("") : `<div class="empty-state">No open deadlines, contradictions, or follow-ups detected.</div>`;
+  }
+
+  /* -------- Event Wiring -------- */
+  function bindEvents() {
+    applyTheme(localStorage.getItem("vivamem_studio_theme") || "dark");
+
+    $("toggle-token-vis").addEventListener("click", () => {
+      const inp = $("login-token");
+      inp.type = inp.type === "password" ? "text" : "password";
+    });
+
+    $("login-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errBox = $("login-error");
+      errBox.classList.add("hidden");
+      const token = $("login-token").value.trim();
+      $("login-submit").disabled = true;
+      try {
+        await api("/api/auth/login", { method: "POST", body: JSON.stringify({ token }) });
+        $("login-token").value = "";
+        enterApp();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove("hidden");
+      } finally {
+        $("login-submit").disabled = false;
+      }
+    });
+
+    $("logout-btn").addEventListener("click", async () => {
+      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      enterLogin();
+    });
+
+    $("theme-toggle").addEventListener("click", () => {
+      const cur = document.documentElement.getAttribute("data-theme");
+      applyTheme(cur === "light" ? "dark" : "light");
+    });
+
+    document.querySelectorAll(".nav-btn").forEach((b) => {
+      b.addEventListener("click", () => switchView(b.dataset.view));
+    });
+
+    $("mobile-menu-btn").addEventListener("click", () => {
+      $("sidebar").classList.toggle("open");
+      $("sidebar-backdrop").classList.toggle("open");
+    });
+    $("sidebar-backdrop").addEventListener("click", () => {
+      $("sidebar").classList.remove("open");
+      $("sidebar-backdrop").classList.remove("open");
+    });
+
+    $("overview-refresh").addEventListener("click", loadOverview);
+    $("sim-run").addEventListener("click", runAutoRecallSim);
+    document.querySelectorAll(".sim-preset").forEach((b) => {
+      b.addEventListener("click", () => {
+        $("sim-prompt").value = b.dataset.prompt || "how does auto recall work?";
+        runAutoRecallSim();
+      });
+    });
+
+    $("recall-form").addEventListener("submit", runSearch);
+    $("tt-valid-slider").addEventListener("input", () => bindSliderToDate($("tt-valid-slider"), $("tt-valid-date"), $("tt-valid-readout")));
+    $("tt-known-slider").addEventListener("input", () => bindSliderToDate($("tt-known-slider"), $("tt-known-date"), $("tt-known-readout")));
+    $("tt-apply").addEventListener("click", loadTimeline);
+
+    document.querySelectorAll(".tt-preset").forEach((b) => {
+      b.addEventListener("click", () => {
+        const d = parseInt(b.dataset.days, 10);
+        if (!d) {
+          $("tt-valid-date").value = "";
+          $("tt-known-date").value = "";
+        } else {
+          const iso = tsToIsoDate(Date.now() / 1000 - d * 86400);
+          $("tt-valid-date").value = iso;
+          $("tt-known-date").value = iso;
+        }
+        loadTimeline();
+      });
+    });
+
+    document.querySelectorAll(".tt-tab").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.ttTab = b.dataset.tab;
+        document.querySelectorAll(".tt-tab").forEach((t) => t.classList.toggle("active", t === b));
+        renderTimelineTable();
+      });
+    });
+
+    $("graph-load").addEventListener("click", () => loadGraph());
+    $("graph-reset").addEventListener("click", () => { $("graph-q").value = ""; loadGraph(""); });
+    $("graph-fit").addEventListener("click", () => { state.graph.camX = 0; state.graph.camY = 0; state.graph.zoom = 1; drawGraph(); });
+
+    const canvas = $("graph-canvas");
+    canvas.addEventListener("mousedown", (e) => {
+      const w = canvasToWorld(e.clientX, e.clientY);
+      const hit = findNodeAt(w.x, w.y);
+      state.graph.lastMouse = { x: e.clientX, y: e.clientY, moved: false };
+      if (hit) {
+        state.graph.dragNode = hit;
+      } else {
+        state.graph.panning = true;
+      }
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (state.view !== "graph") return;
+      if (state.graph.dragNode) {
+        const w = canvasToWorld(e.clientX, e.clientY);
+        state.graph.dragNode.x = w.x;
+        state.graph.dragNode.y = w.y;
+        state.graph.lastMouse.moved = true;
+        drawGraph();
+      } else if (state.graph.panning && state.graph.lastMouse) {
+        state.graph.camX += e.clientX - state.graph.lastMouse.x;
+        state.graph.camY += e.clientY - state.graph.lastMouse.y;
+        state.graph.lastMouse = { x: e.clientX, y: e.clientY, moved: true };
+        drawGraph();
+      } else {
+        const rect = canvas.getBoundingClientRect();
+        if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          const w = canvasToWorld(e.clientX, e.clientY);
+          const hit = findNodeAt(w.x, w.y);
+          const nextHover = hit ? hit.id : null;
+          if (nextHover !== state.graph.hoverId) {
+            state.graph.hoverId = nextHover;
+            canvas.style.cursor = hit ? "pointer" : "grab";
+            drawGraph();
+          }
+        }
+      }
+    });
+    window.addEventListener("mouseup", (e) => {
+      if (state.graph.dragNode && state.graph.lastMouse && !state.graph.lastMouse.moved) {
+        state.graph.selectedId = state.graph.dragNode.id;
+        drawGraph();
+        loadBrief(state.graph.selectedId);
+      }
+      state.graph.dragNode = null;
+      state.graph.panning = false;
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.1 : 0.9;
+      state.graph.zoom = Math.max(0.35, Math.min(2.8, state.graph.zoom * factor));
+      drawGraph();
+    }, { passive: false });
+
+    $("curation-refresh").addEventListener("click", () => loadCuration(false));
+    document.querySelectorAll(".cur-tab").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.curTab = b.dataset.tab;
+        document.querySelectorAll(".cur-tab").forEach((t) => t.classList.toggle("active", t === b));
+        renderCurationList();
+      });
+    });
+
+    $("radar-include-closed").addEventListener("change", () => loadRadar(false));
+    $("radar-scan-btn").addEventListener("click", async () => {
+      $("radar-scan-btn").disabled = true;
+      try {
+        const res = await api("/api/radar/scan", { method: "POST" });
+        state.radar = res.radar;
+        renderRadar();
+        showToast(`Radar scan complete (${res.scan?.total_open || 0} open).`);
+      } catch (err) {
+        showToast(`Scan failed: ${err.message}`, true);
+      } finally {
+        $("radar-scan-btn").disabled = false;
+      }
+    });
+
+    // Global delegated clicks for episodes, graph navigation, curation, radar
+    document.addEventListener("click", async (e) => {
+      const epTrigger = e.target.closest("[data-ep]");
+      if (epTrigger) {
+        e.stopPropagation();
+        openEpisode(epTrigger.dataset.ep);
+        return;
+      }
+      const graphJump = e.target.closest(".graph-jump");
+      if (graphJump) {
+        loadGraph(graphJump.dataset.entity);
+        return;
+      }
+      const curBtn = e.target.closest(".cur-act");
+      if (curBtn) {
+        handleCurationAction(curBtn);
+        return;
+      }
+      const radBtn = e.target.closest(".radar-close");
+      if (radBtn) {
+        radBtn.disabled = true;
+        try {
+          await api(`/api/radar/${radBtn.dataset.id}/close`, {
+            method: "POST",
+            body: JSON.stringify({ status: radBtn.dataset.st, agent: "studio" })
+          });
+          showToast(`Loop marked ${radBtn.dataset.st}.`);
+          await loadRadar(false);
+          await loadOverview();
+        } catch (err) {
+          radBtn.disabled = false;
+          showToast(`Radar update failed: ${err.message}`, true);
+        }
+      }
+    });
+
+    $("drawer-close").addEventListener("click", closeDrawer);
+    $("ep-drawer-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("ep-drawer-backdrop")) closeDrawer();
+    });
+
+    window.addEventListener("resize", resizeCanvasAndDraw);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { closeDrawer(); return; }
+      const tag = (document.activeElement?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.key === "/") {
+        e.preventDefault();
+        switchView("recall");
+        $("recall-q").focus();
+      } else if (["1", "2", "3", "4", "5", "6"].includes(e.key)) {
+        const order = ["overview", "recall", "timetravel", "graph", "curation", "radar"];
+        switchView(order[Number(e.key) - 1]);
+      }
+    });
+  }
+
+  async function boot() {
+    bindEvents();
+    try {
+      const s = await api("/api/auth/session");
+      if (s.authenticated) enterApp();
+      else enterLogin();
+    } catch {
+      enterLogin();
+    }
+  }
+
+  boot();
+})();
+</script>
+</body>
+</html>

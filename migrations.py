@@ -405,9 +405,16 @@ def _backfill_008(con: sqlite3.Connection) -> dict:
     return {"lessons_fts": con.execute("SELECT COUNT(*) FROM lessons_fts").fetchone()[0]}
 
 
+def _backfill_009(con: sqlite3.Connection) -> dict:
+    """Popola e verifica l'indice FTS5 sui fatti esistenti (edges_fts)."""
+    con.execute("INSERT INTO edges_fts(edges_fts) VALUES('rebuild')")
+    con.execute("INSERT INTO edges_fts(edges_fts) VALUES('integrity-check')")
+    return {"edges_fts": con.execute("SELECT COUNT(*) FROM edges_fts").fetchone()[0]}
+
+
 BACKFILLS = {1: _backfill_001, 2: _backfill_002, 3: _backfill_003,
              4: _backfill_004, 5: _backfill_005, 6: _backfill_006,
-             8: _backfill_008}
+             8: _backfill_008, 9: _backfill_009}
 
 
 # ------------------------------------------------------------------ runner

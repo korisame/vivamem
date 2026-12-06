@@ -1,6 +1,6 @@
 [project]
 name = "vivamem"
-version = "3.2.0"
+version = "4.0.0"
 description = "Memoria condivisa persistente per agenti AI su un solo file SQLite (WAL): archivio append-only, grafo temporale, compiler di contesto, ciclo notturno."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -23,6 +23,6 @@ semantic = [
 # Interprete verificato in fase di implementazione (2026-09-06): vedi
 # .python-version e requirements.lock (pip freeze della venv reale).
 python_verified = "3.14.7"
-schema_version = 6
+schema_version = 9
 # Le suite sono script (nessun pytest): run_tests.sh le esegue tutte.
 test_runner = "./run_tests.sh"

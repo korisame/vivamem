@@ -86,7 +86,7 @@ def main() -> None:
     # The Codex profile keeps its existing attribution. Hermes remains on its
     # own stdio configuration and is not redirected to this service.
     os.environ.setdefault("VIVAMEM_NAMESPACE", "codex")
-    from server import mcp
+    from server import mcp, mem
 
     mcp.settings.host = HOST
     mcp.settings.port = PORT
@@ -95,8 +95,10 @@ def main() -> None:
         allowed_hosts=[f"{HOST}:{PORT}", f"localhost:{PORT}"],
         allowed_origins=[f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"],
     )
-    app = mcp.streamable_http_app()
-    app.add_middleware(LocalBearerAuth, token=token)
+    mcp_app = mcp.streamable_http_app()
+    mcp_authed = LocalBearerAuth(mcp_app, token=token)
+    from studio import build_studio_gateway
+    app = build_studio_gateway(mcp_authed, mem_getter=lambda: mem, token=token)
     uvicorn.run(app, host=HOST, port=PORT, access_log=False,
                 proxy_headers=False, log_level="warning")
 
