@@ -13,6 +13,16 @@ eval/*.json
 # stato rimosso deliberatamente e non va ricostruito. L'eval in-repo usa
 # eval/golden_synthetic.jsonl.
 eval/golden.jsonl
+.claude/
+.codex/
+.gemini/
+.env
+*.token
+*.pem
+*.key
+*.tmp
+*.bak
+*.zst
 *.sqlite
 *.sqlite-*
 *.DS_Store

@@ -7,8 +7,10 @@ espone sotto `hooks`."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -34,6 +36,30 @@ INTERNAL = os.environ.get("VIVAMEM_INTERNAL", "").strip() == "1"
 
 _CURRENT_HOOK = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "hook"
 _LOG_MAX_BYTES = 1_048_576
+_CLOSING_TAG_RE = re.compile(r"</\s*(vivamem-(?:state|recall))\b", re.IGNORECASE)
+
+
+def state_dir() -> Path:
+    """Ritorna la cartella privata di stato degli hook (default ~/.vivamem/state, 0700)."""
+    p = Path(os.environ.get("VIVAMEM_STATE_DIR", str(Path.home() / ".vivamem" / "state")))
+    p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    return p
+
+
+def neutralize_context_tags(text: str) -> str:
+    """Neutralizza tag di chiusura </vivamem-state> e </vivamem-recall> nei dati iniettati."""
+    return _CLOSING_TAG_RE.sub(r"&lt;/\1", text)
+
+
+def _warn_stderr(msg: str) -> None:
+    try:
+        print(f"vivamem hook warning: {msg}", file=sys.stderr)
+    except Exception:
+        pass
 
 
 def log(msg: str) -> None:
@@ -44,10 +70,26 @@ def log(msg: str) -> None:
                 LOG.replace(LOG.parent / f"{LOG.name}.1")
         except FileNotFoundError:
             pass
-        with LOG.open("a") as f:
-            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-    except Exception:
-        pass
+        except OSError as e:
+            _warn_stderr(f"rotazione {LOG.name} fallita: {e}")
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(LOG), flags, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n".encode("utf-8", "replace")
+            view = memoryview(line)
+            while len(view):
+                n = os.write(fd, view)
+                if n <= 0:
+                    break
+                view = view[n:]
+        finally:
+            os.close(fd)
+    except OSError as e:
+        _warn_stderr(f"scrittura {LOG.name} fallita: {e}")
 
 
 def read_hook_input() -> dict:
@@ -57,11 +99,12 @@ def read_hook_input() -> dict:
         return {}
 
 
-def get_mem():
+def get_mem(auto_migrate: bool = True):
     """Import lazy di VivaMem. Solo stdlib, nessuna venv richiesta."""
-    sys.path.insert(0, str(VIVAMEM_DIR))
+    if str(VIVAMEM_DIR) not in sys.path:
+        sys.path.insert(0, str(VIVAMEM_DIR))
     from core import VivaMem  # noqa
-    return VivaMem()
+    return VivaMem(auto_migrate=auto_migrate)
 
 
 def record_hook_error(error: str, mem=None) -> None:
@@ -177,15 +220,35 @@ def newest_codex_rollout() -> str:
 
 def cooldown_ok(session_id: str, kind: str) -> bool:
     """Throttling: max un'azione per (sessione, tipo) ogni WARN_COOLDOWN_S."""
-    marker = Path("/tmp") / f"vivamem_{kind}_{session_id or 'na'}"
-    now = time.time()
     try:
-        if marker.exists() and now - marker.stat().st_mtime < WARN_COOLDOWN_S:
+        sdir = state_dir()
+    except OSError:
+        return True
+    digest = hashlib.sha256(f"{kind}\0{session_id or 'na'}".encode("utf-8")).hexdigest()
+    marker = sdir / f"cooldown_{digest}.stamp"
+    now = time.time()
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(str(marker), flags, 0o600)
+        st = os.fstat(fd)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        if st.st_size > 0 and (now - st.st_mtime) < WARN_COOLDOWN_S:
             return False
-        marker.touch()
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{now:.3f}\n".encode("ascii"))
         return True
-    except Exception:
+    except OSError:
         return True
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def safe_main(fn) -> None:

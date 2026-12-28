@@ -117,6 +117,7 @@ FAKE = os.environ.get("VIVAMEM_EMBED_FAKE", "").strip() == "1"
 ENCODE_ENV = "VIVAMEM_EMBED_ENCODE"
 SOCKET_ENV = "VIVAMEM_EMBED_SOCKET"
 DEFAULT_SOCKET = str(Path.home() / ".vivamem" / "embed.sock")
+MAX_EMBED_RESPONSE_BYTES = 16 * 1024 * 1024
 
 # Tabelle. La coppia VECCHIA e' quella del codice v3 ancora in esecuzione nei
 # client vivi: questo modulo la legge solo per descriverla in stats(). La
@@ -164,20 +165,37 @@ def _socket_path() -> str | None:
 
 def _daemon_request(sock_path: str, payload: dict, timeout: float = 15.0) -> dict:
     raw_req = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    deadline = time.monotonic() + max(0.05, float(timeout))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout)
+        s.settimeout(max(0.05, deadline - time.monotonic()))
         s.connect(sock_path)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"timeout vivamem-embed dopo {timeout:.1f}s")
+        s.settimeout(max(0.05, rem))
         s.sendall(raw_req)
         buf = bytearray()
         while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"timeout risposta vivamem-embed dopo {timeout:.1f}s")
+            s.settimeout(max(0.05, rem))
             chunk = s.recv(65536)
             if not chunk:
                 break
             nl = chunk.find(b"\n")
             if nl >= 0:
                 buf.extend(chunk[:nl])
+                if len(buf) > MAX_EMBED_RESPONSE_BYTES:
+                    raise RuntimeError(
+                        f"risposta vivamem-embed supera limite {MAX_EMBED_RESPONSE_BYTES} byte"
+                    )
                 break
             buf.extend(chunk)
+            if len(buf) > MAX_EMBED_RESPONSE_BYTES:
+                raise RuntimeError(
+                    f"risposta vivamem-embed supera limite {MAX_EMBED_RESPONSE_BYTES} byte"
+                )
     if not buf:
         raise RuntimeError("risposta vuota dal daemon vivamem-embed")
     resp = json.loads(buf.decode("utf-8"))
@@ -711,7 +729,8 @@ def _knn(con, qv, k: int) -> list[tuple[int, float]]:
 
 
 def search(mem, query: str, limit: int = 100, *,
-           eligible_ids: set[int] | None = None) -> list:
+           eligible_ids: set[int] | None = None,
+           query_vec=None) -> list:
     """KNN sui chunk, collasso per episodio alla distanza minima, al massimo
     `limit` episodi (SEM-03). Le righe hanno la stessa forma degli altri rami
     (tier compreso) e NON applicano filtri: l'eleggibilita' la decide core.
@@ -734,7 +753,7 @@ def search(mem, query: str, limit: int = 100, *,
         _LAST_DISTANCES = {}
         return []
     try:
-        qv = encode([query])[0]
+        qv = query_vec if query_vec is not None else encode([query])[0]
         backend = storage_backend()
         total_chunks = 0
         if eligible_ids is not None:

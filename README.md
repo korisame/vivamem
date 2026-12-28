@@ -51,7 +51,16 @@ usa VivaMem:
   `memory_episode_timeline`, `memory_get_episodes`.
 - **Osservabilita'**: `memory_health()` espone quarantena, legacy sconosciuti,
   proposte, fatti da rivedere, trascrizioni, errori degli hook, telemetria dei
-  runner, prontezza del ramo semantico, freschezza dello STATE.
+  runner, prontezza del ramo semantico, freschezza dello STATE, parita' FTS5
+  (`fts_parity`), layout e freelist dello storage (`storage`) e stato/eta'
+  dell'ultimo backup (`backup`, con allarme oltre 48 ore).
+- **Hardening 2026-12-28**: `bulk_archive.db` deduplica globalmente i contenuti
+  uguali tramite `bulk_blobs` + `bulk_episodes_raw` + `VIEW bulk_episodes`
+  (retrocompatibile con tabelle legacy), con ricaricamento automatico di
+  `_bulk_con()` su cambio inode dopo `os.replace()`. `memory_search_transcripts`
+  riporta `storage_kind`, `resolved_path` e `tar_member` per archivi `.log`,
+  `.log.zst` e `archive-YYYY-MM.tar.zst`. `com.vivamem.consolidate` gira in
+  locale senza blocco rete e con lock anti-overlap.
 
 ## Novita' della v3 (2026-07-31)
 
@@ -64,7 +73,9 @@ che decidono cosa arriva al modello.
 | `rank.py` | un solo ranker per tutto il sistema: RRF pesata, stem italiano per le ricerche a prefisso, pesi adattivi sull'IDF della query |
 | `embed.py` | quarto ramo semantico opzionale su sqlite-vec + embedding statici locali, a chunk in tabelle additive (`episode_chunk_*`, la coppia v3 dei client vivi non si tocca). Spento per default in ogni processo: il modello (~1 GiB per processo) si carica solo con `VIVAMEM_EMBED_ENCODE=1` o `embed.py --index`; health e readiness non lo caricano mai |
 | `eval/` | harness di regressione per categoria con codici di uscita; corpus sintetico in-repo per la misura di contratto. Il golden set privato non e' nel repo |
-| `backup_cron.sh` | snapshot notturno con `VACUUM INTO` e verifica `integrity_check` |
+| `backup_cron.sh` | snapshot notturno FTS5-free con `VACUUM INTO`, delta `zstd --patch-from --long=29`, retention `KEEP_DAYS=30`, verifica settimanale automatica e rotazione `manifest.jsonl`/log LaunchAgent |
+| `restore_backup.sh` | ripristino verificato `--type memory|bulk --dest ...` con ricostruzione indici e trigger FTS5 (`--rebuild-fts`) |
+| `scripts/migrate_bulk_blobs.py` | migrazione one-shot di `bulk_archive.db` allo schema deduplicato (`bulk_blobs` + `VIEW bulk_episodes`), pre-check `lsof`, parita' SHA-256, rollback automatico e WAL |
 
 Cambiamenti di contratto rispetto alla 2.0:
 
@@ -125,8 +136,13 @@ and independent HTTP sessions instead of starting one stdio backend per chat.
   records it; a crash at any point is recovered by the next hook run with
   no duplicate and no hole, and `memory_health().transcripts.archives`
   reports any archive that is missing, truncated or longer than its ledger
-  (`hooks/session_dump.py --verify` / `--repair`). Codex and Hermes
-  do not pass a transcript path: for them only explicit writes are captured.
+  (`hooks/session_dump.py --verify` / `--repair`). Closed transcripts move
+  losslessly across three tiers: active `.log`, warm `.log.zst` (header with
+  `decompressed_size`), and cold monthly `archive-YYYY-MM.tar.zst` (`--long=29`
+  plus `archive-YYYY-MM.manifest.json`); `verify_archives()` and
+  `memory_search_transcripts()` resolve all three transparently. Codex and Hermes
+  do not pass a transcript path: for them only
+  explicit writes are captured.
 
 ## Tests
 
@@ -140,7 +156,9 @@ Suites: `test_v3`, `test_v4`, `test_vivamem`, `test_compiler`, `test_graph`,
 `test_runner_contract`, `test_skills_contract`,
 `test_adversarial_review_20260906` (the independent reviewer's suite,
 adopted in round 3: every assertion is a hard failure, no expected-fail
-path). All suites use throwaway DBs, mock LLM runners and fake CLIs;
+path), `test_hardening_20261228` (bulk dedup, inode reload, requeue,
+compression tiers, backup/restore delta, health alerts). All suites use
+throwaway DBs, mock LLM runners and fake CLIs;
 production data is never touched.
 `.github/workflows/tests.yml` runs them on ubuntu and macos without the
 semantic extras.

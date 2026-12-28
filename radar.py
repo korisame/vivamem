@@ -81,11 +81,13 @@ def _parse_due_ts(text: str, base_ts: float) -> tuple[Optional[float], Optional[
 
 
 def _short_title(text: str, max_len: int = 130) -> str:
-    clean = " ".join((text or "").split())
+    from core import neutralize_delimiters
+    clean = " ".join(neutralize_delimiters(text or "").split())
     if clean.startswith("["):
         idx = clean.find("]")
         if 0 < idx < 40 and idx + 1 < len(clean):
             clean = clean[idx + 1:].strip()
+    clean = neutralize_delimiters(clean)
     if len(clean) <= max_len:
         return clean
     return clean[: max_len - 3].rsplit(" ", 1)[0] + "..."

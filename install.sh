@@ -3,6 +3,7 @@
 #   ./install.sh            # venv, deps, DB init, skills, cron
 #   ./install.sh --dry-run  # show what would happen
 set -e
+umask 077
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DATA="${VIVAMEM_HOME:-$HOME/.vivamem}"
 VENV="$HERE/.venv"          # PKG-01: definito PRIMA di ogni uso (era indefinito)
@@ -25,8 +26,13 @@ fi
 
 # 2. data dir + DB init (schema is created on first open; never destructive)
 run mkdir -p "$DATA/state" "$HERE/backups"
-run "$HERE/.venv/bin/python" -c "import sys; sys.path.insert(0,'$HERE'); \
-from core import VivaMem; print(VivaMem().stats())"
+[[ ! -L "$DATA" ]] && run chmod 700 "$DATA"
+[[ ! -L "$DATA/state" ]] && run chmod 700 "$DATA/state"
+[[ ! -L "$HERE/backups" ]] && run chmod 700 "$HERE/backups"
+run "$VENV/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); from core import VivaMem; print(VivaMem().stats())' "$HERE"
+for dbf in "$DATA/memory.db" "$DATA/bulk_archive.db" "$DATA/STATE.md"; do
+  [[ -f "$dbf" && ! -L "$dbf" ]] && run chmod 600 "$dbf"
+done
 
 # 3. skills -> Claude Code + Codex (kept in sync)
 for dst in "$HOME/.claude/skills" "$HOME/.codex/skills"; do
@@ -42,6 +48,7 @@ done
 # 4. nightly sleep cycle (launchd)
 PLIST="$HOME/Library/LaunchAgents/com.vivamem.consolidate.plist"
 if [[ ! -f "$PLIST" && -z "$DRYRUN" ]]; then
+  mkdir -p "$HOME/Library/Logs/VivaMem"
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,9 +56,11 @@ if [[ ! -f "$PLIST" && -z "$DRYRUN" ]]; then
   <key>Label</key><string>com.vivamem.consolidate</string>
   <key>ProgramArguments</key><array><string>$HERE/consolidate_cron.sh</string></array>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
-  <key>StandardErrorPath</key><string>$HERE/consolidate.launchd.log</string>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/VivaMem/vivamem-consolidate.log</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/VivaMem/vivamem-consolidate.log</string>
 </dict></plist>
 EOF
+  chmod 600 "$PLIST"
   launchctl load "$PLIST"
   echo "   launchd com.vivamem.consolidate loaded (03:30)"
 else
@@ -80,6 +89,9 @@ echo "== done"
 # Il modello va in cache huggingface (HF_HOME) con una procedura SEPARATA e
 # online (RUNBOOK.md, "Ramo semantico"): questo installer NON scarica modelli
 # e non indicizza. La prontezza si verifica con `embed.py --readiness`.
+# Nota pinning dipendenze opzionali: mantenere model2vec e numpy allineati a
+# requirements.lock (es. model2vec==0.8.2, numpy==2.5.1, sqlite-vec==0.1.9) o
+# verificare gli hash nel lockfile prima di aggiornare.
 echo "Installo le dipendenze del ramo semantico opzionale (sqlite-vec, model2vec, numpy)..."
 run "$VENV/bin/pip" install --quiet "sqlite-vec==0.1.9" model2vec numpy || \
   echo "  (saltato: VivaMem funziona lo stesso, ramo semantico spento)"

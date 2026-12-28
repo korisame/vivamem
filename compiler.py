@@ -368,10 +368,18 @@ class ContextCompiler:
         cap = self.cfg["recall_item_chars"]
         out = []
         for r in res:
-            c = " ".join(r.content.split())
+            c = _core.neutralize_delimiters(r.content)
+            c = " ".join(c.split())
             if len(c) > cap:
                 c = c[:cap] + f"... [full: memory_get_episode({r.id})]"
-            out.append((f"- [ep:{r.id}|{_date(r.ts)}|{r.agent}|{r.kind}] {c}", r.id))
+            sk = r.source_kind or ""
+            if r.trust is not None and int(r.trust) >= 2:
+                src_tag = f"|{sk or 'unknown'}|t2/untrusted"
+            elif sk:
+                src_tag = f"|{sk}"
+            else:
+                src_tag = ""
+            out.append((f"- [ep:{r.id}|{_date(r.ts)}|{r.agent}|{r.kind}{src_tag}] {c}", r.id))
         return out
 
     def _items_turns(self, turns: list) -> list[tuple[str, Any]]:

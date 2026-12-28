@@ -19,9 +19,12 @@ cd ~/vivamem
 .venv/bin/python sleep.py --requeue-legacy   # riaccoda gli episodi 'legacy_unknown' (vedi sotto)
 .venv/bin/python sleep.py --requeue-before N # idem, solo id <= N
 .venv/bin/python runner.py                   # configurazione effettiva dei runner (describe, mai un crash)
-.venv/bin/python hooks/session_dump.py --verify           # archivi raw contro il registro (sha256, nessun testo)
+.venv/bin/python hooks/session_dump.py --verify           # archivi raw contro il registro (.log/.zst/solid, sha256)
 .venv/bin/python hooks/session_dump.py --repair <archivio> # rigenera un archivio mancante/troncato dal transcript
-./backup_cron.sh                             # snapshot verificato
+.venv/bin/python hooks/session_dump.py --compress-cold    # compressione lossless a 3 fasce (.log / .log.zst / .tar.zst)
+.venv/bin/python scripts/migrate_bulk_blobs.py --dry-run  # anteprima migrazione dedup bulk_archive.db
+./backup_cron.sh                                          # snapshot delta FTS5-free + verifica settimanale
+./restore_backup.sh --type memory --dest /tmp/m.db        # restore verificato con rebuild FTS5
 ```
 
 Igiene dell'archivio in una riga:
@@ -33,9 +36,9 @@ Igiene dell'archivio in una riga:
 Tutte le suite di test (DB usa e getta, mai la produzione):
 
 ```bash
-./run_tests.sh      # test_v3 test_vivamem test_compiler test_graph test_state test_sleep
+./run_tests.sh      # test_v3 test_v4 test_vivamem test_compiler test_graph test_state test_sleep
                     # test_namespace test_audit_20260906 test_runner_contract test_skills_contract
-                    # test_adversarial_review_20260906
+                    # test_adversarial_review_20260906 test_hardening_20261228
 ```
 
 Misura di contratto sul corpus sintetico (non e' qualita' del retrieval reale):
@@ -67,23 +70,41 @@ Misura di contratto sul corpus sintetico (non e' qualita' del retrieval reale):
 
 ## Backup e prova di ripristino
 
+`backup_cron.sh` esegue `VACUUM INTO` su staging, rimuove le tabelle FTS5 solo
+sullo staging salvando il DDL esatto in `.meta.json`, crea baseline e delta
+`zstd --patch-from --long=29` per `memory.db` e `bulk_archive.db`, applica
+retention `KEEP_DAYS=30`, ruota `manifest.jsonl` e i log LaunchAgent, lancia
+`session_dump.py --compress-cold` (fail-noisy su errore) ed esegue una verifica
+restore settimanale automatica (`weekly_verify` con stamp
+`.restore-verify-stamp`).
+
 ```bash
-./backup_cron.sh                       # VACUUM INTO + integrity_check
-crontab -l | { cat; echo "20 3 * * * $HOME/vivamem/backup_cron.sh"; } | crontab -
+./backup_cron.sh
+./restore_backup.sh --type memory --dest /tmp/restore-memory.db --rebuild-fts
+./restore_backup.sh --type bulk --dest /tmp/restore-bulk.db --rebuild-fts
+sqlite3 /tmp/restore-memory.db "PRAGMA integrity_check; PRAGMA user_version;"
+rm -f /tmp/restore-memory.db /tmp/restore-bulk.db
 ```
 
-Il ripristino va PROVATO, non assunto. A ogni cambio di schema:
+Gli snapshot `*pre-migration*`, `*pre-v3*` e `*pre-arch*` non vengono mai
+cancellati dalla retention.
 
-```bash
-cp ~/.vivamem/backups/memory-<data>.db /tmp/restore-test.db
-sqlite3 /tmp/restore-test.db "PRAGMA integrity_check; PRAGMA user_version;"
-VIVAMEM_DB=/tmp/restore-test.db .venv/bin/python eval/run.py | head -20
-rm /tmp/restore-test.db
-```
+## Bulk deduplicato e archivi trascrizione a 3 fasce
 
-Se il golden set gira sul backup, il backup e' vivo. Gli snapshot
-`*pre-migration*` e `*pre-v3*` non vengono mai cancellati dalla retention:
-sono l'unico modo di tornare indietro da uno schema sbagliato.
+- **`bulk_archive.db`**: schema deduplicato globalmente con `bulk_blobs` +
+  `bulk_episodes_raw` + `VIEW bulk_episodes` (retrocompatibile con tabelle
+  legacy). `_bulk_con()` controlla l'inode e ricarica automaticamente la
+  connessione dopo un `os.replace()`. Per migrare un archivio legacy:
+  `scripts/migrate_bulk_blobs.py` verifica assenza di handle aperti via `lsof`
+  (exit 2 se occupato), controlla parita' SHA-256, usa rollback automatico su
+  errore e ripristina `journal_mode=wal`.
+- **Trascrizioni a 3 fasce**: `.log` attivo, `.log.zst` warm (7-30g, con
+  `decompressed_size` nell'header), `archive-YYYY-MM.tar.zst` mensile oltre 30g
+  (`zstd -19 --long=29` + `archive-YYYY-MM.manifest.json`). `verify_archives()`
+  e `memory_search_transcripts()` risolvono le tre fasce in trasparenza.
+- **Segnali `health()`**: `fts_parity` (allarme su drift > 0), `storage`
+  (`bulk_layout`, `freelist_count`, `transcripts_storage`) e `backup` (allarme
+  oltre 48h o su errori recenti in `backup.log`).
 
 ## Cosa guardare quando qualcosa sembra sbagliato
 
@@ -113,7 +134,9 @@ sono l'unico modo di tornare indietro da uno schema sbagliato.
 
 ## Ciclo notturno
 
-`launchd` alle 03:30 (`com.vivamem.consolidate`), backup alle 03:20 da crontab.
+`launchd` alle 03:30 (`com.vivamem.consolidate`, esecuzione locale senza
+blocco di rete e con lock directory anti-overlap in
+`~/.vivamem/state/consolidate.lock`), backup alle 03:20 da crontab.
 
 **Fase 1** (sempre, deterministica, nessun LLM, nessuna rete): ricalcola
 `state_rank`, il pin derivato e le citazioni, chiude i fatti con TTL scaduto,

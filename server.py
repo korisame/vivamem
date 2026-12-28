@@ -27,7 +27,7 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from compiler import ContextCompiler
-from core import VivaMem
+from core import VivaMem, redact
 
 mcp = FastMCP("vivamem_mcp")
 mem = VivaMem()
@@ -92,7 +92,15 @@ def _iso_ts(s: str, field_name: str):
 
 
 def _err(e: Exception) -> str:
-    return _j({"error": f"{type(e).__name__}: {e}"})
+    if isinstance(e, ValueError):
+        msg, _ = redact(str(e))
+        return _j({"error": f"ValueError: {msg}"})
+    try:
+        safe_ctx, _ = redact(str(e))
+        sys.stderr.write(f"[vivamem_mcp] {type(e).__name__}: {safe_ctx[:240]}\n")
+    except Exception:
+        pass
+    return _j({"error": f"{type(e).__name__}: errore interno"})
 
 
 SNIPPET_CHARS = 700
@@ -353,14 +361,32 @@ def memory_search_transcripts(
     try:
         res = mem.recall(query, k=k, tier="bulk", with_context=False,
                          session_id=session_id or None, caller=_agent(""))
-        archives = {r["session_id"]: r["archive_path"] for r in mem.con.execute(
-            "SELECT session_id, archive_path FROM raw_sources")}
-        return _j({"results": [
-            {"episode_id": r.id, "id": r.id, "ts": r.ts, "agent": r.agent,
-             "score": r.score, "session_id": r.session_id,
-             "archive_path": archives.get(r.session_id),
-             "content": r.content[:900]} for r in res],
-            "session_id": session_id or None})
+        sids = sorted({r.session_id for r in res if r.session_id})
+        archives: dict[str, str] = {}
+        if sids:
+            ph = ",".join("?" for _ in sids)
+            for row in mem.con.execute(
+                f"SELECT session_id, archive_path FROM raw_sources "
+                f"WHERE session_id IN ({ph}) ORDER BY updated_at DESC, id DESC",
+                sids,
+            ):
+                archives.setdefault(row["session_id"], row["archive_path"])
+        manifest_cache: dict = {}
+        items = []
+        for r in res:
+            ap = archives.get(r.session_id) if r.session_id else None
+            info = (mem.resolve_archive_path(ap, manifest_cache=manifest_cache)
+                    if ap else None)
+            items.append({
+                "episode_id": r.id, "id": r.id, "ts": r.ts, "agent": r.agent,
+                "score": r.score, "session_id": r.session_id,
+                "archive_path": ap,
+                "storage_kind": info["storage_kind"] if info else None,
+                "resolved_path": info["resolved_path"] if info else None,
+                "tar_member": info["tar_member"] if info else None,
+                "content": r.content[:900],
+            })
+        return _j({"results": items, "session_id": session_id or None})
     except Exception as e:
         return _err(e)
 
@@ -867,14 +893,26 @@ if __name__ == "__main__":
         os.environ["VIVAMEM_EMBED_SOCKET"] = str(_default_sock)
         mem.invalidate_semantic_cache()
     if "--http" in sys.argv:
-        port = 8765
+        import local_http_service
+        host_env = os.environ.get("VIVAMEM_HTTP_HOST", "127.0.0.1")
+        try:
+            host = local_http_service.validate_loopback_host(host_env)
+        except ValueError as e:
+            sys.stderr.write(f"error: {e}\n")
+            raise SystemExit(2)
+        port_val = os.environ.get("VIVAMEM_HTTP_PORT", "").strip()
         if "--port" in sys.argv:
-            port = int(sys.argv[sys.argv.index("--port") + 1])
-        # 127.0.0.1 e non 0.0.0.0: un bridge MCP non autenticato in ascolto su
-        # tutte le interfacce espone in scrittura l'intera memoria condivisa a
-        # chiunque sia sulla rete locale.
-        mcp.settings.host = os.environ.get("VIVAMEM_HTTP_HOST", "127.0.0.1")
-        mcp.settings.port = port
-        mcp.run(transport="streamable-http")
+            idx = sys.argv.index("--port")
+            if idx + 1 >= len(sys.argv):
+                sys.stderr.write("error: --port richiede un numero di porta\n")
+                raise SystemExit(2)
+            port_val = sys.argv[idx + 1]
+        try:
+            port = local_http_service.validate_port(port_val or str(local_http_service.PORT))
+        except ValueError as e:
+            sys.stderr.write(f"error: {e}\n")
+            raise SystemExit(2)
+        # Delega sempre al servizio autenticato (LocalBearerAuth + Studio gateway).
+        local_http_service.main(host=host, port=port, mcp_obj=mcp, mem_obj=mem)
     else:
         mcp.run(transport="stdio")

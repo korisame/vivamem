@@ -26,22 +26,47 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from core import redact as _redact
 import briefs as _briefs
 import lessons_evo as _lessons_evo
 import radar as _radar
 
 SESSION_COOKIE = "vivamem_studio_session"
 SESSION_TTL_SECONDS = 86400
+MAX_SESSIONS = 32
+DEFAULT_PORT = 8765
+MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+LOGIN_RATE_LIMIT_MAX = 10
+LOGIN_RATE_LIMIT_WINDOW_S = 60.0
 CSRF_HEADER = "x-requested-with"
 CSRF_VALUE = "VivaMemStudio"
 STUDIO_HTML_PATH = Path(__file__).resolve().parent / "studio_ui.html"
+STUDIO_JS_PATH = Path(__file__).resolve().parent / "studio_ui.js"
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _configured_port(port: Optional[int] = None) -> int:
+    if port is not None:
+        return int(port)
+    raw = os.environ.get("VIVAMEM_HTTP_PORT", "").strip()
+    if raw:
+        try:
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+        except ValueError:
+            pass
+    return DEFAULT_PORT
 
 STUDIO_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <rect width="64" height="64" rx="14" fill="#141312"/>
@@ -55,7 +80,7 @@ STUDIO_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 
 
 _CSP_HEADER = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data:; "
     "connect-src 'self'; "
@@ -75,28 +100,48 @@ def _sec_headers(resp: Response, no_store: bool = False) -> Response:
     return resp
 
 
-def _is_local_host(host_header: str) -> bool:
-    if not host_header:
-        return True
+def _is_local_host(host_header: str, port: Optional[int] = None) -> bool:
+    if not host_header or not host_header.strip():
+        return False
+    expected_port = _configured_port(port)
     h = host_header.strip().lower()
     if h.startswith("[::1]"):
         rest = h[5:]
-        return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
-    name, sep, port = h.partition(":")
-    if sep and not port.isdigit():
+        if not rest:
+            return expected_port == 80
+        if rest.startswith(":") and rest[1:].isdigit():
+            return rest[1:] == str(expected_port)
         return False
-    return name in ("127.0.0.1", "localhost")
+    name, sep, port_str = h.partition(":")
+    if name not in ("127.0.0.1", "localhost"):
+        return False
+    if not sep:
+        return expected_port == 80
+    if not port_str.isdigit():
+        return False
+    return port_str == str(expected_port)
 
 
-def _is_local_origin(origin_header: str) -> bool:
-    if not origin_header:
-        return True
-    o = origin_header.strip().lower()
-    for prefix in ("http://127.0.0.1", "http://localhost", "http://[::1]"):
-        if o == prefix or o.startswith(prefix + ":"):
-            tail = o[len(prefix):]
-            return tail == "" or (tail.startswith(":") and tail[1:].isdigit())
-    return False
+def _is_local_origin(origin_header: str, port: Optional[int] = None) -> bool:
+    if not origin_header or not origin_header.strip():
+        return False
+    expected_port = _configured_port(port)
+    try:
+        parsed = urlsplit(origin_header.strip())
+        parsed_port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path != "" or parsed.query != "" or parsed.fragment != "":
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    effective_port = 80 if parsed_port is None else parsed_port
+    return effective_port == expected_port
 
 
 def _has_table(con: sqlite3.Connection, name: str) -> bool:
@@ -146,23 +191,64 @@ def _safe_embed_info(mem) -> dict[str, Any]:
             ).fetchone()[0])
             if _has_table(mem.con, "episode_chunk_meta") else 0
         )
+        raw_reason = getattr(mem, "_semantic_reason", None) or st.get("reason")
+        safe_reason = _redact(str(raw_reason))[0][:180] if raw_reason else None
+        raw_sock = st.get("socket") or os.environ.get("VIVAMEM_EMBED_SOCKET", "")
         return {
             "enabled": bool(mem.semantic_enabled()),
-            "reason": getattr(mem, "_semantic_reason", None) or st.get("reason"),
+            "reason": safe_reason,
             "backend": st.get("backend") or "none",
-            "socket": st.get("socket") or os.environ.get("VIVAMEM_EMBED_SOCKET", ""),
+            "socket": Path(raw_sock).name if raw_sock else "",
             "daemon_alive": (st.get("backend") == "rust-daemon" and bool(st.get("available"))),
             "indexed": indexed,
             "pending": max(0, curated - indexed),
             "model": st.get("model") or "",
         }
     except Exception as e:
-        return {"enabled": False, "error": f"{type(e).__name__}: {e}"}
+        return {"enabled": False, "error": f"{type(e).__name__}: status unavailable"}
+
+
+class _LoginRateLimiter:
+    def __init__(
+        self,
+        max_attempts: int = LOGIN_RATE_LIMIT_MAX,
+        window_s: float = LOGIN_RATE_LIMIT_WINDOW_S,
+    ):
+        self.max_attempts = max_attempts
+        self.window_s = window_s
+        self._lock = threading.Lock()
+        self._hits: dict[str, list[float]] = {}
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            if len(self._hits) > 128:
+                stale_keys = [
+                    k for k, ts_list in self._hits.items()
+                    if not ts_list or ts_list[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
+                while len(self._hits) > 128:
+                    oldest_k = min(
+                        self._hits.items(),
+                        key=lambda kv: kv[1][-1] if kv[1] else 0.0,
+                    )[0]
+                    self._hits.pop(oldest_k, None)
+            bucket = [t for t in self._hits.get(key, ()) if t >= cutoff]
+            if len(bucket) >= self.max_attempts:
+                self._hits[key] = bucket
+                return False
+            bucket.append(now)
+            self._hits[key] = bucket
+            return True
 
 
 class _SessionStore:
-    def __init__(self, token: str):
+    def __init__(self, token: str, max_sessions: int = MAX_SESSIONS):
         self._token = token
+        self._max_sessions = max(1, int(max_sessions))
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
 
@@ -176,6 +262,9 @@ class _SessionStore:
         now = time.time()
         with self._lock:
             self._prune_locked(now)
+            while len(self._sessions) >= self._max_sessions:
+                oldest_sid = min(self._sessions.items(), key=lambda kv: kv[1])[0]
+                self._sessions.pop(oldest_sid, None)
             self._sessions[sid] = now + SESSION_TTL_SECONDS
         return sid
 
@@ -208,34 +297,77 @@ class StudioAuthMiddleware:
     """Authenticates /api/* with Bearer token or HttpOnly session cookie."""
 
     _PUBLIC_EXACT = frozenset({
-        "/", "/ui", "/ui/", "/ui/favicon.svg",
+        "/", "/ui", "/ui/", "/ui/favicon.svg", "/ui/studio_ui.js",
         "/api/auth/login", "/api/auth/logout", "/api/auth/session",
     })
 
-    def __init__(self, app, sessions: _SessionStore):
+    def __init__(
+        self,
+        app,
+        sessions: _SessionStore,
+        port: Optional[int] = None,
+        max_body_bytes: int = MAX_BODY_BYTES,
+    ):
         self.app = app
         self.sessions = sessions
+        self.port = _configured_port(port)
+        self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        stype = scope["type"]
+        if stype == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "WebSocket not allowed"})
+            return
+        if stype != "http":
             await self.app(scope, receive, send)
             return
 
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
         host = headers.get(b"host", b"").decode("latin-1", "ignore")
-        if not _is_local_host(host):
+        if not _is_local_host(host, port=self.port):
             resp = _sec_headers(JSONResponse({"error": "Forbidden host"}, status_code=403), no_store=True)
             await resp(scope, receive, send)
             return
 
-        method = (scope.get("method") or "GET").upper()
-        origin = headers.get(b"origin", b"").decode("latin-1", "ignore")
-        if method in ("POST", "PUT", "PATCH", "DELETE") and origin and not _is_local_origin(origin):
-            resp = _sec_headers(JSONResponse({"error": "Forbidden origin"}, status_code=403), no_store=True)
-            await resp(scope, receive, send)
-            return
+        raw_cl = headers.get(b"content-length")
+        if raw_cl is not None:
+            try:
+                content_length = int(raw_cl.decode("ascii").strip())
+                if content_length < 0:
+                    raise ValueError("negative")
+            except (UnicodeDecodeError, ValueError):
+                resp = _sec_headers(JSONResponse({"error": "Invalid Content-Length"}, status_code=400), no_store=True)
+                await resp(scope, receive, send)
+                return
+            if content_length > self.max_body_bytes:
+                resp = _sec_headers(JSONResponse({"error": "Request body too large"}, status_code=413), no_store=True)
+                await resp(scope, receive, send)
+                return
 
+        method = (scope.get("method") or "GET").upper()
         path = scope.get("path") or "/"
+        origin = headers.get(b"origin", b"").decode("latin-1", "ignore").strip()
+        sec_fetch_site = headers.get(b"sec-fetch-site", b"").decode("latin-1", "ignore").strip().lower()
+        csrf = headers.get(CSRF_HEADER.encode("ascii"), b"").decode("latin-1", "ignore").strip()
+        has_csrf = csrf.lower() == CSRF_VALUE.lower()
+
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
+                resp = _sec_headers(JSONResponse({"error": "Forbidden cross-site request"}, status_code=403), no_store=True)
+                await resp(scope, receive, send)
+                return
+            if origin and not _is_local_origin(origin, port=self.port):
+                resp = _sec_headers(JSONResponse({"error": "Forbidden origin"}, status_code=403), no_store=True)
+                await resp(scope, receive, send)
+                return
+            if path == "/api/auth/logout" and not (origin or has_csrf):
+                resp = _sec_headers(
+                    JSONResponse({"error": "Missing Origin or X-Requested-With CSRF header"}, status_code=403),
+                    no_store=True,
+                )
+                await resp(scope, receive, send)
+                return
+
         auth_mode = self._check_auth(headers)
         scope["studio_auth"] = auth_mode
 
@@ -248,8 +380,7 @@ class StudioAuthMiddleware:
                 await resp(scope, receive, send)
                 return
             if auth_mode == "cookie" and method in ("POST", "PUT", "PATCH", "DELETE"):
-                csrf = headers.get(CSRF_HEADER.encode("ascii"), b"").decode("latin-1", "ignore").strip()
-                if csrf.lower() != CSRF_VALUE.lower():
+                if not has_csrf:
                     resp = _sec_headers(
                         JSONResponse({"error": "Missing X-Requested-With CSRF header"}, status_code=403),
                         no_store=True,
@@ -257,7 +388,35 @@ class StudioAuthMiddleware:
                     await resp(scope, receive, send)
                     return
 
-        await self.app(scope, receive, send)
+        received_bytes = 0
+
+        async def capped_receive():
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                body = message.get("body", b"") or b""
+                received_bytes += len(body)
+                if received_bytes > self.max_body_bytes:
+                    raise _BodyTooLarge()
+            return message
+
+        started = False
+
+        async def tracked_send(message):
+            nonlocal started
+            if message.get("type") == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, capped_receive, tracked_send)
+        except _BodyTooLarge:
+            if not started:
+                resp = _sec_headers(
+                    JSONResponse({"error": "Request body too large"}, status_code=413),
+                    no_store=True,
+                )
+                await resp(scope, receive, send)
 
     def _check_auth(self, headers: dict[bytes, bytes]) -> str:
         raw_auth = headers.get(b"authorization", b"").decode("latin-1", "ignore")
@@ -277,8 +436,19 @@ def _read_cookie(request: Request, name: str) -> str:
 
 
 async def _json_body(request: Request) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > MAX_BODY_BYTES:
+            raise _BodyTooLarge()
+        chunks.append(chunk)
+    if not chunks:
+        return {}
     try:
-        data = await request.json()
+        data = json.loads(b"".join(chunks))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -319,9 +489,15 @@ def _xray_branches(branches: dict[str, int]) -> dict[str, Any]:
 def build_studio_app(
     mem_getter: Callable[[], Any],
     token: str,
+    port: Optional[int] = None,
 ) -> Starlette:
     """Build standalone Starlette ASGI app for VivaMem Studio."""
     sessions = _SessionStore(token)
+    login_limiter = _LoginRateLimiter()
+    expected_port = _configured_port(port)
+
+    async def _handle_body_too_large(_request: Request, _exc: _BodyTooLarge) -> Response:
+        return _err("Request body too large", status_code=413)
 
     async def index_redirect(_request: Request) -> Response:
         return _sec_headers(RedirectResponse("/ui", status_code=307))
@@ -332,6 +508,12 @@ def build_studio_app(
         html = STUDIO_HTML_PATH.read_text(encoding="utf-8")
         return _sec_headers(Response(html, media_type="text/html; charset=utf-8"))
 
+    async def ui_js(_request: Request) -> Response:
+        if not STUDIO_JS_PATH.exists():
+            return _sec_headers(Response("studio_ui.js not found", status_code=404))
+        js = STUDIO_JS_PATH.read_text(encoding="utf-8")
+        return _sec_headers(Response(js, media_type="application/javascript; charset=utf-8"))
+
     async def ui_favicon(_request: Request) -> Response:
         return _sec_headers(Response(STUDIO_FAVICON_SVG, media_type="image/svg+xml"))
 
@@ -339,6 +521,11 @@ def build_studio_app(
         return _ok({"authenticated": bool(request.scope.get("studio_auth"))})
 
     async def auth_login(request: Request) -> Response:
+        client_key = request.client.host if request.client and request.client.host else "local"
+        if not login_limiter.allow(client_key):
+            resp = _err("Too many login attempts", status_code=429)
+            resp.headers["Retry-After"] = str(int(LOGIN_RATE_LIMIT_WINDOW_S))
+            return resp
         body = await _json_body(request)
         supplied = str(body.get("token") or "").strip()
         if not sessions.verify_token(supplied):
@@ -1070,6 +1257,7 @@ def build_studio_app(
         Route("/ui", ui_shell, methods=["GET"]),
         Route("/ui/", ui_shell, methods=["GET"]),
         Route("/ui/favicon.svg", ui_favicon, methods=["GET"]),
+        Route("/ui/studio_ui.js", ui_js, methods=["GET"]),
         Route("/api/auth/session", auth_session, methods=["GET"]),
         Route("/api/auth/login", auth_login, methods=["POST"]),
         Route("/api/auth/logout", auth_logout, methods=["POST"]),
@@ -1089,8 +1277,8 @@ def build_studio_app(
         Route("/api/radar/scan", api_radar_scan, methods=["POST"]),
         Route("/api/radar/{lid:int}/close", api_radar_close, methods=["POST"]),
     ]
-    app = Starlette(routes=routes)
-    app.add_middleware(StudioAuthMiddleware, sessions=sessions)
+    app = Starlette(routes=routes, exception_handlers={_BodyTooLarge: _handle_body_too_large})
+    app.add_middleware(StudioAuthMiddleware, sessions=sessions, port=expected_port)
     return app
 
 
@@ -1102,7 +1290,11 @@ class StudioASGIGateway:
         self.studio_app = studio_app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        stype = scope["type"]
+        if stype == "websocket":
+            await send({"type": "websocket.close", "code": 1008, "reason": "WebSocket not allowed"})
+            return
+        if stype != "http":
             await self.mcp_app(scope, receive, send)
             return
         path = scope.get("path") or "/"
@@ -1121,7 +1313,8 @@ def build_studio_gateway(
     mcp_asgi_app,
     mem_getter: Callable[[], Any],
     token: str,
+    port: Optional[int] = None,
 ) -> StudioASGIGateway:
     """Attach VivaMem Studio alongside an authenticated MCP ASGI app."""
-    studio_app = build_studio_app(mem_getter=mem_getter, token=token)
+    studio_app = build_studio_app(mem_getter=mem_getter, token=token, port=port)
     return StudioASGIGateway(mcp_asgi_app=mcp_asgi_app, studio_app=studio_app)

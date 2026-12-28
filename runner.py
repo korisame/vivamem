@@ -44,12 +44,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+import archive_io as _archive_io
 
 TIMEOUT_DEFAULT = 300
 PROBE_TIMEOUT = 20
@@ -80,12 +83,31 @@ class RunnerError(RuntimeError):
     pass
 
 
-# Limiti dei timeout (secondi interi): sotto 1 non ha senso, sopra un giorno
-# e' quasi certamente un'unita' sbagliata ("300000" per millisecondi).
+# Limiti dei timeout (secondi interi): sotto 1 non ha senso, e il tetto di 3600s
+# resta strettamente inferiore a STALE_CLAIM_S (7200s) in sleep.py.
 TIMEOUT_MIN_S = 1
-TIMEOUT_MAX_S = 86400
+TIMEOUT_MAX_S = 3600
 RUNNER_NAMES = ("claude-cli", "codex-cli")
 KNOWN_KEYS = ("preferred", "timeout_s", "probe_timeout_s", "claude", "codex")
+
+_FALLBACK_SECRET_RE = re.compile(
+    r"(?i)(sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|"
+    r"AKIA[0-9A-Z]{16}|IT\d{2}[A-Z]\d{10}[A-Za-z0-9]{12}|"
+    r"(?:password|passwd|api[_\- ]?key|secret|bearer)\s*[:=]\s*\S{6,})"
+)
+
+
+def _redact_text(text: str) -> str:
+    """Redige eventuali segreti in stderr/errori prima di salvarli o sollevarli."""
+    if not text:
+        return ""
+    try:
+        from core import redact as _redact
+        cleaned, _ = _redact(text)
+        return cleaned
+    except Exception:
+        return _FALLBACK_SECRET_RE.sub("[REDATTO]", text)
 
 
 def _empty_config(path: Path) -> dict:
@@ -288,7 +310,7 @@ def _run_capped(cmd: list[str], prompt: str, timeout: int, name: str) -> str:
     if r["timed_out"]:
         raise RunnerError(f"{name}: timeout {timeout}s (gruppo terminato)")
     if r["rc"] != 0:
-        raise RunnerError(f"{name}: rc={r['rc']}: {r['stderr'][:300]}")
+        raise RunnerError(f"{name}: rc={r['rc']}: {_redact_text(r['stderr'])[:300]}")
     return r["stdout"]
 
 
@@ -299,6 +321,7 @@ def _log(mem, runner: str, model: str | None, purpose: str, r: dict,
         return
     try:
         now = time.time()
+        safe_err = _redact_text(error)[:500] if error is not None else None
         with mem.write():
             mem.con.execute(
                 "INSERT INTO runner_log (ts, created_at, runner, model, purpose, rc, "
@@ -307,7 +330,7 @@ def _log(mem, runner: str, model: str | None, purpose: str, r: dict,
                 (now, now, runner, model, purpose,
                  None if r.get("timed_out") else r.get("rc"),
                  r.get("duration_s"), prompt_chars, len(r.get("stdout") or ""),
-                 error))
+                 safe_err))
     except Exception:
         pass
 
@@ -380,14 +403,14 @@ class _Base:
                                self.name)
             ok = (not r["timed_out"]) and r["rc"] == 0 and bool(r["stdout"].strip())
             err = None if ok else (
-                "timeout" if r["timed_out"] else f"rc={r['rc']}: {r['stderr'][:300]}")
+                "timeout" if r["timed_out"]
+                else f"rc={r['rc']}: {_redact_text(r['stderr'])[:300]}")
         except Exception as e:
             ok, r, err = False, {"rc": None, "duration_s": None, "stdout": ""}, str(e)
         _log(mem, self.name, self.cheap, "probe", r, len(prompt), err)
         cache[self.name] = {"ok": ok, "ts": time.time()}
         try:
-            PROBE_CACHE.parent.mkdir(parents=True, exist_ok=True)
-            PROBE_CACHE.write_text(json.dumps(cache))
+            _archive_io.write_atomic_json(PROBE_CACHE, cache, mode=0o600)
         except Exception:
             pass
         return ok
@@ -402,7 +425,7 @@ class _Base:
         if r["timed_out"]:
             err = f"timeout {timeout}s (gruppo terminato)"
         elif r["rc"] != 0:
-            err = f"rc={r['rc']}: {r['stderr'][:300]}"
+            err = f"rc={r['rc']}: {_redact_text(r['stderr'])[:300]}"
         _log(mem, self.name, model, "phase2", r, len(prompt), err)
         if err:
             raise RunnerError(f"{self.name}: {err}")
@@ -415,7 +438,10 @@ class ClaudeCLI(_Base):
     family = "claude"
 
     def _cmd(self, model: str) -> list[str]:
-        return ["claude", "-p", "--model", model, "--output-format", "text"]
+        return [
+            "claude", "-p", "--model", model, "--output-format", "text",
+            "--tools", "", "--strict-mcp-config",
+        ]
 
 
 class CodexCLI(_Base):
@@ -424,7 +450,10 @@ class CodexCLI(_Base):
     family = "codex"
 
     def _cmd(self, model: str) -> list[str]:
-        return ["codex", "exec", "--model", model, "--skip-git-repo-check", "-"]
+        return [
+            "codex", "exec", "--model", model, "--skip-git-repo-check",
+            "-s", "read-only", "-",
+        ]
 
 
 def describe(config: dict | None = None) -> dict:

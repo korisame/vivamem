@@ -23,7 +23,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -428,6 +430,35 @@ def snapshot(db_path: str, label: str = "pre-migration") -> str:
         con.execute("VACUUM INTO ?", (str(dest),))
     finally:
         con.close()
+    try:
+        os.chmod(dest, 0o600)
+    except OSError as exc:
+        sys.stderr.write(
+            f"[VivaMem] WARN chmod 0600 fallito su snapshot {dest}: {exc}\n"
+        )
+        sys.stderr.flush()
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        zdest = Path(f"{dest}.zst")
+        try:
+            subprocess.run(
+                [zstd_bin, "-3", "-T0", "-q", "-f", str(dest), "-o", str(zdest)],
+                check=True, timeout=300,
+            )
+            os.chmod(zdest, 0o600)
+            subprocess.run(
+                [zstd_bin, "-tq", str(zdest)],
+                check=True, timeout=120,
+            )
+            dest.unlink(missing_ok=True)
+            return str(zdest)
+        except Exception as exc:
+            sys.stderr.write(
+                f"[VivaMem] WARN compressione zstd snapshot fallita "
+                f"({type(exc).__name__}: {exc}); mantengo {dest}\n"
+            )
+            sys.stderr.flush()
+            zdest.unlink(missing_ok=True)
     return str(dest)
 
 
